@@ -1,0 +1,185 @@
+# Human: Quill, a canvas design editor for `.pen` files written in Rust, as a Craft app. The root package is the
+# desktop app (egui window); `crates/pen-doc` is the window-free document library it builds on.
+# Agent: workspace root AND the binary package `quill`; members inherit [workspace.package], [workspace.dependencies]
+# and [workspace.lints] (docs/agent-rules/rust-quality.md in the user's other projects).
+[workspace]
+resolver = "3"
+members = ["crates/pen-doc"]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.99"
+license-file = "../LICENSE"
+publish = false
+
+[workspace.dependencies]
+pen-doc = { path = "crates/pen-doc" }
+
+# Human: The storytold Craft libraries, all from one craft-libs commit so they agree with each other.
+# Agent: craft-atomic = crash-safe saves; craft-settings = config.toml in the suite's folder; craft-dialogs = native
+# file dialogs that never block winit; craft-quit + craft-menu = macOS quit that asks about unsaved work.
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "915fc544587fb9ce7c3d0110f4be7159bca0ff16" }
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "915fc544587fb9ce7c3d0110f4be7159bca0ff16" }
+craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "915fc544587fb9ce7c3d0110f4be7159bca0ff16" }
+craft-quit = { git = "https://github.com/storytold/craft-libs", rev = "915fc544587fb9ce7c3d0110f4be7159bca0ff16", features = ["egui"] }
+craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "915fc544587fb9ce7c3d0110f4be7159bca0ff16" }
+# Human: Writes PDF exports as vectors with their fonts inside (craft-pdf's writer over the Krilla library, with
+# its own shaping of a line of text). Krilla is the copy craft-libs carries, patched in below, which craft-pdf needs.
+craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "915fc544587fb9ce7c3d0110f4be7159bca0ff16", features = ["write-simple-text"] }
+# Human: The shared AI data model; Quill uses its secret type, which can't be printed or saved by accident.
+craft-ai-core = { git = "https://github.com/storytold/craft-libs", rev = "915fc544587fb9ce7c3d0110f4be7159bca0ff16" }
+
+# Human: The window and UI, on the storytold egui fork (patched below) like every Craft app.
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+# Human: `clipboard` connects copy and paste to the system clipboard; without it egui keeps a clipboard of its
+# own inside the app, and text copied from the chat or pasted into the message box never crosses over.
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard"] }
+
+# Human: Reading and writing `.pen` JSON. `preserve_order` keeps unknown keys in the order the file had them.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["preserve_order", "float_roundtrip"] }
+# Human: Renaming Quill's entry in Codex's `config.toml` with the rest of the file kept as the user wrote it; the
+# version craft-settings already builds with, so no crate is added to Cargo.lock.
+toml_edit = "=0.25.19"
+# Human: Filling SVG paths with holes (icons, arrows) correctly; egui only fills convex shapes.
+lyon_tessellation = "=1.0.23"
+# Human: `build_path` for the AI tools: shapes combined into one outline (union, subtract, intersect) with their
+# curves kept, and a text's letters as outlines. kurbo is linesweeper's path type; skrifa and harfrust are the
+# versions egui already draws and shapes text with, so letters come out as they are drawn.
+linesweeper = "=0.5.0"
+kurbo = "=0.13.1"
+skrifa = { version = "=0.44.0", default-features = false, features = ["std"] }
+harfrust = "=0.12.0"
+# Human: The Lucide icon set (ISC licence) as SVG text, for `icon` and `icon_font` nodes.
+lucide-static-svg = { version = "=1.72.0", default-features = false, features = ["svg"] }
+# Human: Reads the pictures of image fills (PNG, JPEG, WebP, GIF) from the user's disk.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Human: Writes the `--screenshot` picture.
+png = "=0.18.1"
+# Human: Deflate and the CRC-32 checksum for a `.quill` file's blocks (`src/bundle/quill.rs`) and for reading the
+# zip container of an older bundle (`src/bundle/zip.rs`). The
+# version the png crate already builds with, so no crate is added to Cargo.lock.
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+log = "=0.4.34"
+# Human: Keeps API keys in the operating system's keychain (macOS Keychain, Windows Credential Manager, Linux
+# Secret Service) instead of a file.
+keyring = "=4.2.0"
+# Human: blocking HTTPS for the chat's calls to a provider's API: rustls and bundled root certificates, no
+# async runtime, no OpenSSL. The same client the Craft libraries use.
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls", "gzip"] }
+# Human: checks that a release's checksums were signed with our offline key before an update is installed
+# (docs/RELEASING.md). Only verifies, and has no dependencies of its own.
+minisign-verify = "=0.3.0"
+# Human: Only for the macOS start-up hook that keeps a `--screenshot` run from taking focus; the same fork eframe uses.
+winit = { version = "=0.30.13", default-features = false }
+# Human: Runs shader effects on the GPU. The same wgpu eframe draws with (one copy in Cargo.lock); named here
+# only to switch on its GLSL reader, since shader files are WebGL fragment shaders. That adds one crate, pp-rs.
+# Agent: MUST stay the exact version eframe resolves to, or two wgpu copies would be built and their types differ.
+wgpu = { version = "=30.0.2", default-features = false, features = ["glsl"] }
+# Human: Plays the welcome film's music and sound effects (an MP3 kept in the app) through the computer's
+# speakers. Only playing and only MP3 are switched on: no recording, no other formats.
+rodio = { version = "=0.23.0", default-features = false, features = ["playback", "mp3"] }
+env_logger = { version = "=0.11.11", default-features = false, features = ["auto-color"] }
+# Human: Puts the icon and the program's name into quill.exe when it is built on Windows (build.rs).
+winresource = { version = "=0.1.34", default-features = false }
+
+# Human: The code-quality gate from the user's Rust projects (rust-quality.md). `cargo clippy --all-targets -- -D
+# warnings` turns every warning into a failure; dead code and `allow` attributes are denied outright.
+# Agent: no unsafe; no #[allow(..)] (narrow #[expect(lint, reason = "..")] on one item only); dead_code never silenced.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+dead_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+# Human: No panics in production paths; tests may still unwrap (clippy.toml allows it in tests).
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+
+[package]
+name = "quill"
+description = "Canvas design editor for .pen files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+pen-doc.workspace = true
+craft-atomic.workspace = true
+craft-settings.workspace = true
+dirs = "7"
+craft-dialogs.workspace = true
+craft-quit.workspace = true
+craft-menu.workspace = true
+craft-ai-core.workspace = true
+craft-pdf.workspace = true
+keyring.workspace = true
+ureq.workspace = true
+minisign-verify.workspace = true
+egui.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true
+lyon_tessellation.workspace = true
+linesweeper.workspace = true
+kurbo.workspace = true
+skrifa.workspace = true
+harfrust.workspace = true
+lucide-static-svg.workspace = true
+image.workspace = true
+png.workspace = true
+flate2.workspace = true
+log.workspace = true
+rodio.workspace = true
+wgpu.workspace = true
+env_logger.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Human: one unit and fat LTO make the smallest, fastest app; release builds take longer for it.
+# Agent: no `panic = "abort"`: craft-dialogs catches a panicking native dialog (`catch_unwind`), and the recovery
+# writer and the chat's stderr readers count on `join()` giving `Err` for a thread that panicked.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Human: Keep the complete egui family and winit on the storytold fork commits the Craft apps use.
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+# Human: craft-pdf builds only with the Krilla that craft-libs carries (its patches); the same commit as the libraries.
+krilla = { git = "https://github.com/storytold/craft-libs", rev = "915fc544587fb9ce7c3d0110f4be7159bca0ff16" }

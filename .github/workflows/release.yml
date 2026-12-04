@@ -1,0 +1,226 @@
+name: Release
+
+# Pushing a tag like v1.2.3 builds Quill for Windows and macOS and puts the
+# files into a draft of a GitHub release. The draft becomes public once its
+# checksums are signed by hand with the offline key
+# (installer/sign-release.sh); installed copies of Quill then find the
+# release on their own. See docs/RELEASING.md.
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  prepare:
+    name: Check the version and take the notes
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check that the tag is the version in app/Cargo.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' app/Cargo.toml | head -n 1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "The tag is $TAG but app/Cargo.toml says $version." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Take the release notes from the changelog
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # The section headed "## [1.2.3]", up to the next section or the links at the end.
+          awk -v version="$VERSION" '
+            index($0, "## [" version "]") == 1 { found = 1; next }
+            found && (/^## \[/ || /^\[[^]]+\]: /) { exit }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "CHANGELOG.md has no section for $VERSION." >&2
+            exit 1
+          fi
+          cat release-notes.md
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  windows:
+    name: Build for Windows
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the Rust toolchain
+        working-directory: app
+        run: rustup toolchain install
+
+      - name: Test
+        working-directory: app
+        run: cargo test --workspace --locked
+
+      - name: Install the WiX Toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
+
+      - name: Install Inno Setup
+        run: choco install innosetup --version 6.7.1 --no-progress -y
+
+      - name: Build the program and the installers
+        shell: pwsh
+        run: ./installer/build.ps1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: app/target/installer/*
+          if-no-files-found: error
+
+  macos:
+    name: Build for macOS
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      # Installed copies of Quill take an update only when it is signed by
+      # our team (2G3936C5F4). A release signed ad hoc would be refused by
+      # every one of them, so a release without all five secrets stops here,
+      # before anything is built. Only the names are printed, never a value.
+      - name: Check that the signing and notary secrets are there
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          missing=""
+          for name in MACOS_CERTIFICATE MACOS_CERTIFICATE_PASSWORD MACOS_NOTARY_KEY MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER; do
+            if [ -z "${!name}" ]; then
+              missing="$missing $name"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::These repository secrets are empty:$missing. A release must be signed with the Developer ID and notarised: installed copies of Quill refuse an update that isn't signed by our team, so an ad hoc signed release would leave every user without updates. Set the secrets (docs/RELEASING.md) and push the tag again."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the Rust toolchain
+        working-directory: app
+        run: rustup toolchain install
+
+      - name: Test
+        working-directory: app
+        run: cargo test --workspace --locked
+
+      # The app is signed with a Developer ID and notarised. A release never
+      # gets here without the secrets (the first step stops it); the ad hoc
+      # path below is only for a run that isn't a release.
+      # docs/RELEASING.md says how to make the secrets.
+      - name: Take the signing certificate and the notary key
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+        run: |
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::warning::No MACOS_CERTIFICATE secret: the Mac app is signed ad hoc and not notarised."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(uuidgen)
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 -k "$keychain"
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity=$(security find-identity -v -p codesigning "$keychain" \
+            | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)
+          if [ -z "$identity" ]; then
+            echo "::error::MACOS_CERTIFICATE holds no Developer ID Application certificate."
+            exit 1
+          fi
+          printf '%s' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "QUILL_SIGN_IDENTITY=$identity"
+            echo "QUILL_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the app and the disk image
+        env:
+          QUILL_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          QUILL_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: ./installer/build-macos.sh
+
+      - name: Throw the signing keychain away
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8"
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: app/target/installer/*
+          if-no-files-found: error
+
+  publish:
+    name: Draft the release
+    needs: [prepare, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      - name: Gather the files and write their checksums
+        run: |
+          mkdir release
+          cp artifacts/windows/* artifacts/macos/* release/
+          cd release
+          # One "<sha256>  <name>" line per file, as sha256sum writes and checks them.
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # A draft: nobody is offered it yet. The key that signs SHA256SUMS.txt
+      # is deliberately not among this repository's secrets, so that whoever
+      # gets into the repository or this workflow still can't make a release
+      # installed copies would take. installer/sign-release.sh signs the
+      # checksums on the maintainer's computer and publishes the draft.
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Quill $VERSION" \
+            --notes-file artifacts/release-notes/release-notes.md \
+            --verify-tag \
+            --draft
+          echo "::notice::The release is a draft. Sign and publish it: installer/sign-release.sh $VERSION"
