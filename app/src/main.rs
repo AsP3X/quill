@@ -39,6 +39,9 @@ mod keys;
 mod legacy;
 mod link;
 mod liquid;
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the Finder hands files over through an Objective-C delegate, which objc2 defines only with unsafe")]
+mod macos_open;
 mod material;
 mod menus;
 mod motion;
@@ -176,6 +179,11 @@ fn main() -> ExitCode {
                 }
             }));
         }
+        // Human: designs opened from the Finder come to the app that runs; a run that only takes a picture
+        // takes none.
+        if launch.screenshot.is_none() {
+            macos_open::install();
+        }
         options
     };
     let result = eframe::run_native(
@@ -187,6 +195,8 @@ fn main() -> ExitCode {
             if let Err(e) = craft_menu::mac::install_app_menu(&cc.egui_ctx, "Quill") {
                 log::warn!("app menu: kept winit's Quit, which ends the app without asking: {e}");
             }
+            #[cfg(target_os = "macos")]
+            macos_open::wake_with(&cc.egui_ctx);
             Ok(Box::new(app::App::new(cc, launch)))
         }),
     );

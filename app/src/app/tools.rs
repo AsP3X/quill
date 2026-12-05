@@ -243,7 +243,28 @@ fn want_faces(value: &Value) {
     }
 }
 
+/// The paths a second Quill handed over in a `quill/open` call.
+fn handed_paths(arguments: &Value) -> Vec<PathBuf> {
+    arguments.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from).collect()
+}
+
 impl App {
+    /// Opens files the user opened from outside: handed over by a second Quill, or from the Finder. Each opens in
+    /// a tab, and the window comes to the front, un-minimised.
+    // Human: while an older version keeps the app from continuing, they wait for the gate to open.
+    fn open_handed(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if self.gate.is_open() {
+            for path in &paths {
+                self.open_path(path);
+            }
+        } else {
+            self.held.extend(paths); // Transition (old name): remove in the cleanup release.
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
     /// Answers the tool calls that have come in since the last time.
     // Human: a change waits while the user is dragging something on the canvas (the drag would otherwise work on
     // a document that changed under it); everything else is answered at once.
@@ -251,6 +272,13 @@ impl App {
     pub(super) fn serve_tools(&mut self, ctx: &egui::Context) {
         self.finish_pictures(ctx);
         self.finish_exports();
+        #[cfg(target_os = "macos")]
+        {
+            let opened = crate::macos_open::take();
+            if !opened.is_empty() {
+                self.open_handed(ctx, opened);
+            }
+        }
         let mut calls = std::mem::take(&mut self.waiting);
         calls.extend(self.tool_calls.try_iter().map(|call| (call, Instant::now())));
         if calls.is_empty() {
@@ -269,10 +297,7 @@ impl App {
             if !self.gate.is_open() {
                 // Transition (old name): remove in the cleanup release.
                 if call.tool == crate::link::OPEN {
-                    let paths = call.arguments.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-                    self.held.extend(paths.map(std::path::PathBuf::from));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.open_handed(ctx, handed_paths(&call.arguments));
                     // A second Quill that stopped waiting has gone; there is no one to tell.
                     let _ = call.reply.send(Ok(Vec::new()));
                 } else if self.gate.gate == super::gate::Gate::Checking {
@@ -286,12 +311,7 @@ impl App {
             // Human: files a second Quill passes on are the user's own doing, whatever the settings say
             // about AI models: they open in tabs and the window comes to the front.
             if call.tool == crate::link::OPEN {
-                for path in call.arguments.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                    self.open_path(Path::new(path));
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                ctx.request_repaint();
+                self.open_handed(ctx, handed_paths(&call.arguments));
                 // A second Quill that stopped waiting opens the files itself; there is no one to tell.
                 let _ = call.reply.send(Ok(Vec::new()));
                 continue;
