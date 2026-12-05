@@ -40,7 +40,7 @@ mod legacy;
 mod link;
 mod liquid;
 #[cfg(target_os = "macos")]
-#[expect(unsafe_code, reason = "the Finder hands files over through an Objective-C delegate, which objc2 defines only with unsafe")]
+#[expect(unsafe_code, reason = "the Finder hands files over in an Apple Event, whose handler objc2 installs only with unsafe")]
 mod macos_open;
 mod material;
 mod menus;
