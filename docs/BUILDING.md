@@ -112,8 +112,8 @@ a Mac; an Apple Silicon Mac builds the Intel half too.
 `installer/Info.plist` is what macOS reads about the app. Its bundle
 identifier, `dev.quill.desktop`, must never change.
 
-The Mac app does not yet open a `.pen` file that is double-clicked in the
-Finder.
+The Finder opens `.quill` and `.pen` files in Quill, which `installer/Info.plist`
+declares as their default app; Quill takes them in `app/src/macos_open.rs`.
 
 ### The icon
 

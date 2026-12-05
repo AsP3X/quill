@@ -73,11 +73,11 @@ ureq = { version = "=3.5.0", default-features = false, features = ["rustls", "gz
 minisign-verify = "=0.3.0"
 # Human: Only for the macOS start-up hook that keeps a `--screenshot` run from taking focus; the same fork eframe uses.
 winit = { version = "=0.30.13", default-features = false }
-# Human: Only for opening designs from the Finder (src/macos_open.rs): Quill's own application delegate. The
+# Human: Only for opening designs from the Finder (src/macos_open.rs): Quill's own "open documents" handler. The
 # versions eframe's other dependencies already use, so nothing new is built.
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSNotification", "NSObject", "NSString", "NSURL"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObject", "NSString", "NSURL"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication"] }
 # Human: Runs shader effects on the GPU. The same wgpu eframe draws with (one copy in Cargo.lock); named here
 # only to switch on its GLSL reader, since shader files are WebGL fragment shaders. That adds one crate, pp-rs.
 # Agent: MUST stay the exact version eframe resolves to, or two wgpu copies would be built and their types differ.
