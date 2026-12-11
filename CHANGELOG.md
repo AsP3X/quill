@@ -9,6 +9,12 @@ in the app before they download the update. Write it for them.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-11
+
+Quill can now export a design's layers to PNG files from the command line,
+with no window, on macOS, Windows and Linux, and every export looks the same
+on every screen.
+
 ### Added
 
 - **`quill export` makes PNG files without a window.** `quill export
@@ -19,12 +25,8 @@ in the app before they download the update. Write it for them.
   needs no screen, so checks and CI can run it, and it ends with an error
   when a layer couldn't be exported.
 
-- **CI on Linux.** fmt, clippy and the tests run on Ubuntu with no display and
-  no sound system, plus a job that draws the glass shader on Mesa's software
-  GPU. A new export golden test runs `quill export` on a small design set in
-  Inter and JetBrains Mono (kept in the repository with their OFL licences)
-  and compares the pictures on every system. Glass tests that find no GPU say
-  so, and CI counts them.
+- **Quill is tested on Linux too,** with no screen and no sound system, so
+  `quill export` can run in CI there.
 
 ### Changed
 
