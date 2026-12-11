@@ -1,13 +1,16 @@
 //! Runs a compiled shader on the GPU and reads the picture it drew back into memory.
 //!
-//! The app's window is drawn by eframe through wgpu; this borrows that same device. A shader is run once, over
-//! a picture-sized target, and the result joins the other baked effect pictures, so the GPU isn't asked again
-//! until the layer or the shader changes.
+//! The app's window is drawn by eframe through wgpu; this borrows that same device. With no window (`quill
+//! export`, the tests) it makes a device of its own, with no surface, on the adapter the environment names or
+//! the system's own, and on a software adapter when there is no other (Mesa's lavapipe or llvmpipe, Windows'
+//! WARP). A shader is run once, over a picture-sized target, and the result joins the other baked effect
+//! pictures, so the GPU isn't asked again until the layer or the shader changes.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -27,13 +30,43 @@ fn main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Rows of a texture copied to a buffer start at multiples of this many bytes.
 const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-/// How long to wait for the GPU to hand a picture back.
+/// How long to wait for the GPU to hand a picture back, at least; it grows with the picture (see [`patience`]).
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How much longer a software adapter is waited for than a graphics card.
+const SOFTWARE_SLOWER: u32 = 10;
+/// The variable that sets the least time to wait for the GPU, in seconds, in place of [`PATIENCE`].
+const PATIENCE_VARIABLE: &str = "QUILL_GPU_TIMEOUT";
 
-/// The window's GPU device, with what has been built on it for shaders.
+/// The adapter shaders run on, as a summary names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adapter {
+    /// Its name, as its driver gives it.
+    pub name: String,
+    /// The graphics interface it is reached through (Metal, Vulkan, DX12, GL).
+    pub backend: String,
+    /// What kind of device it is (a graphics card of its own, one built in, the processor).
+    pub kind: String,
+    /// Whether it draws on the processor: a software adapter.
+    pub software: bool,
+}
+
+impl Adapter {
+    fn of(info: &wgpu::AdapterInfo) -> Adapter {
+        Adapter {
+            name: info.name.clone(),
+            backend: info.backend.to_string(),
+            kind: format!("{:?}", info.device_type),
+            software: info.device_type == wgpu::DeviceType::Cpu,
+        }
+    }
+}
+
+/// The GPU device, with what has been built on it for shaders.
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The adapter, when known.
+    adapter: Option<Adapter>,
     vertex: wgpu::ShaderModule,
     /// A shader's pipeline and the layout of its inputs, by a hash of its source.
     pipelines: Mutex<HashMap<u64, Arc<Built>>>,
@@ -47,47 +80,124 @@ struct Built {
 }
 
 static GPU: OnceLock<Gpu> = OnceLock::new();
+/// Whether a device of this process's own may be made when none was given ([`allow_own_device`]).
+static OWN: AtomicBool = AtomicBool::new(false);
+/// Why no device of its own could be made, once that was tried.
+static OWN_TRIED: OnceLock<Option<String>> = OnceLock::new();
+/// The least time to wait for the GPU, when set by [`set_patience`].
+static PATIENCE_SET: Mutex<Option<Duration>> = Mutex::new(None);
 
-/// Keeps the window's device for running shaders. Called once at start-up; without it shaders aren't drawn.
-pub fn install(device: wgpu::Device, queue: wgpu::Queue) {
+/// Keeps `device` (the window's, or one of this process's own) for running shaders; `adapter` is what it
+/// runs on. Called once; without it shaders aren't drawn.
+pub fn install(device: wgpu::Device, queue: wgpu::Queue, adapter: Option<&wgpu::AdapterInfo>) {
     let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("shader effect vertex"),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VERTEX)),
     });
     // A second call would only find the same device already kept.
-    let _ = GPU.set(Gpu { device, queue, vertex, pipelines: Mutex::default(), busy: Mutex::default() });
+    let _ = GPU.set(Gpu { device, queue, adapter: adapter.map(Adapter::of), vertex, pipelines: Mutex::default(), busy: Mutex::default() });
 }
 
-/// Whether there is a GPU device to run shaders on.
+/// Lets this process make a GPU device of its own the first time a shader needs one: for a run with no
+/// window to borrow one from.
+pub fn allow_own_device() {
+    OWN.store(true, Ordering::Relaxed);
+}
+
+/// Whether there is a GPU device to run shaders on. With [`allow_own_device`], the first call makes one.
+// Agent: the first call after `allow_own_device` BLOCKS while wgpu looks for adapters (a fraction of a second).
 #[must_use]
 pub fn ready() -> bool {
+    if GPU.get().is_none() && OWN.load(Ordering::Relaxed) {
+        OWN_TRIED.get_or_init(|| make_own().err());
+    }
     GPU.get().is_some()
+}
+
+/// The adapter shaders run on, when there is a device.
+#[must_use]
+pub fn adapter() -> Option<Adapter> {
+    GPU.get().and_then(|gpu| gpu.adapter.clone())
+}
+
+/// Why this process has no device of its own, when it tried to make one and couldn't.
+#[must_use]
+pub fn why_none() -> Option<String> {
+    OWN_TRIED.get().cloned().flatten()
+}
+
+/// Sets the least time to wait for the GPU to hand a picture back, in place of [`PATIENCE`] and of the
+/// variable `QUILL_GPU_TIMEOUT`.
+pub fn set_patience(least: Duration) {
+    *lock(&PATIENCE_SET) = Some(least);
+}
+
+/// How long to wait for the GPU to draw a picture of `pixels` (the target and the pictures it samples,
+/// together): the least time, and as much again for every million pixels, ten times that on a software adapter.
+// Human: a software adapter draws a screen-sized glass panel in seconds where a graphics card takes
+// milliseconds; a fixed five seconds failed large pictures on it. The least time is set by `quill export
+// --gpu-timeout`, or by the variable `QUILL_GPU_TIMEOUT` (seconds).
+fn patience(pixels: u64, software: bool) -> Duration {
+    let least = lock(&PATIENCE_SET).or_else(|| {
+        std::env::var(PATIENCE_VARIABLE)
+            .ok()
+            .and_then(|seconds| seconds.trim().parse::<f64>().ok())
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+    });
+    let least = least.unwrap_or(PATIENCE);
+    let millions = u32::try_from(pixels / 1_000_000).unwrap_or(u32::MAX).saturating_add(1);
+    least.saturating_mul(millions).saturating_mul(if software { SOFTWARE_SLOWER } else { 1 })
+}
+
+/// The value of a future that only has to be asked again until it is ready (wgpu's, outside the browser).
+fn wait<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return value;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Makes a GPU device of this process's own, with no surface, and keeps it for shaders.
+///
+/// # Errors
+/// A sentence when no adapter is found or none gives a device.
+// Human: `WGPU_BACKEND` picks the graphics interfaces looked at (`vulkan`, `gl`, `dx12`, `metal`) and
+// `WGPU_ADAPTER_NAME` an adapter by a part of its name, so a build server can run on a software adapter (for
+// example `WGPU_BACKEND=vulkan` with Mesa's lavapipe). Without them the system's own adapter is taken, and
+// with none, the fallback adapter: one on the processor, which is WARP on Windows.
+fn make_own() -> Result<(), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let named = std::env::var("WGPU_ADAPTER_NAME").ok().map(|name| name.to_lowercase());
+    let adapter = if let Some(name) = &named {
+        wait(instance.enumerate_adapters(wgpu::Backends::all()))
+            .into_iter()
+            .find(|adapter| adapter.get_info().name.to_lowercase().contains(name))
+            .ok_or_else(|| format!("no GPU adapter's name has \"{name}\" in it (WGPU_ADAPTER_NAME)"))?
+    } else {
+        let options = |fallback: bool| wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::from_env().unwrap_or_default(),
+            force_fallback_adapter: fallback,
+            ..Default::default()
+        };
+        wait(instance.request_adapter(&options(false)))
+            .or_else(|_| wait(instance.request_adapter(&options(true))))
+            .map_err(|error| format!("no GPU adapter was found: {error}"))?
+    };
+    let info = adapter.get_info();
+    let (device, queue) = wait(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .map_err(|error| format!("the GPU adapter {} gave no device: {error}", info.name))?;
+    install(device, queue, Some(&info));
+    Ok(())
 }
 
 /// Makes a GPU device of the test's own and keeps it for shaders, since a test has no window to borrow one
 /// from. Returns whether there is a device now; a machine without any adapter has none.
-// Human: `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` pick the adapter, so a build server can run these tests on a
-// software adapter (for example `WGPU_BACKEND=vulkan` with lavapipe, or `dx12` with WARP).
 #[cfg(test)]
 pub fn install_for_tests() -> bool {
-    /// The value of a future that only has to be asked again until it is ready.
-    fn wait<T>(future: impl Future<Output = T>) -> T {
-        let mut future = std::pin::pin!(future);
-        loop {
-            if let Poll::Ready(value) = future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-                return value;
-            }
-            std::thread::yield_now();
-        }
-    }
-    static TRIED: OnceLock<()> = OnceLock::new();
-    TRIED.get_or_init(|| {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(adapter) = wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else { return };
-        if let Ok((device, queue)) = wait(adapter.request_device(&wgpu::DeviceDescriptor::default())) {
-            install(device, queue);
-        }
-    });
+    allow_own_device();
     ready()
 }
 
@@ -103,7 +213,7 @@ pub struct Input<'a> {
     pub mirror: bool,
 }
 
-/// The value of a future that is ready at once, as wgpu's are outside the browser.
+/// The value of a future that is ready at once, as wgpu's mostly are outside the browser.
 fn at_once<T>(future: impl Future<Output = T>) -> Option<T> {
     let future = std::pin::pin!(future);
     match future.poll(&mut Context::from_waker(Waker::noop())) {
@@ -117,9 +227,12 @@ fn at_once<T>(future: impl Future<Output = T>) -> Option<T> {
 ///
 /// # Errors
 /// A sentence when there is no GPU, an input doesn't fit, or the GPU refuses the shader.
-// Agent: BLOCKS the calling thread until the GPU has drawn (at most `PATIENCE`); MAIN-THREAD in practice.
+// Agent: BLOCKS the calling thread until the GPU has drawn (at most `patience`); MAIN-THREAD in practice.
 pub fn run(program: &Program, size: (u32, u32), block: &[u8], inputs: &[Input<'_>]) -> Result<Vec<u8>, String> {
-    let gpu = GPU.get().ok_or("this window has no GPU device to run shaders on")?;
+    if !ready() {
+        return Err(why_none().unwrap_or_else(|| "there is no GPU device to run shaders on".to_owned()));
+    }
+    let gpu = GPU.get().ok_or("there is no GPU device to run shaders on")?;
     let limit = gpu.device.limits().max_texture_dimension_2d;
     if size.0 == 0 || size.1 == 0 || size.0 > limit || size.1 > limit {
         return Err(format!("a picture of {} × {} pixels doesn't fit the GPU", size.0, size.1));
@@ -307,10 +420,31 @@ impl Gpu {
             // The receiver is only gone when this call has already given up waiting.
             let _ = sent.send(result);
         });
-        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(PATIENCE) }).map_err(|e| e.to_string())?;
-        mapped.recv_timeout(PATIENCE).map_err(|_| "the GPU didn't hand the picture back")?.map_err(|e| e.to_string())?;
+        let pixels = u64::from(size.0) * u64::from(size.1) + inputs.iter().map(|input| u64::from(input.w) * u64::from(input.h)).sum::<u64>();
+        let patience = patience(pixels, self.adapter.as_ref().is_some_and(|adapter| adapter.software));
+        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(patience) }).map_err(|e| e.to_string())?;
+        mapped
+            .recv_timeout(patience)
+            .map_err(|_| format!("the GPU didn't hand the picture back within {:.0} seconds (--gpu-timeout waits longer)", patience.as_secs_f64()))?
+            .map_err(|e| e.to_string())?;
         let data = readback.get_mapped_range(..).map_err(|e| e.to_string())?;
         let (row, width) = (usize::try_from(row).map_err(|e| e.to_string())?, usize::try_from(size.0 * 4).map_err(|e| e.to_string())?);
         Ok(data.chunks(row).flat_map(|line| line.get(..width).unwrap_or(&[]).iter().copied()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_for_the_gpu_grows_with_the_picture_and_on_a_software_adapter() {
+        // Set for the whole test run: no other test asks for a particular wait.
+        set_patience(Duration::from_secs(2));
+        assert_eq!(patience(500_000, false), Duration::from_secs(2));
+        assert_eq!(patience(5_184_000, false), Duration::from_secs(12));
+        assert_eq!(patience(500_000, true), Duration::from_secs(20));
+        // An absurd size waits absurdly long, without overflowing.
+        assert!(patience(u64::MAX, true) > Duration::from_secs(1_000_000));
     }
 }

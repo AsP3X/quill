@@ -441,7 +441,7 @@ fn install_drawing(cc: &eframe::CreationContext<'_>) {
     crate::faces::warm();
     // Human: shader effects run on the same GPU device the window is drawn with.
     if let Some(state) = &cc.wgpu_render_state {
-        crate::gpu::install(state.device.clone(), state.queue.clone());
+        crate::gpu::install(state.device.clone(), state.queue.clone(), Some(&state.adapter.get_info()));
     }
 }
 

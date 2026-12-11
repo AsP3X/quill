@@ -37,6 +37,12 @@ in the app before they download the update. Write it for them.
   letters a face lacks (⌘ taken from a symbol font), and `--strict-fonts`
   refuses such a layer. `--fonts DIR` adds folders of fonts to look in.
 
+- **`quill export` draws shader effects and liquid glass on a GPU of its
+  own,** with no window: the system's, the one `WGPU_ADAPTER_NAME` names, or
+  a software one (Mesa's lavapipe or llvmpipe, Windows' WARP) when there is
+  no other. The summary names it. A slow software GPU is waited for longer,
+  and `--gpu-timeout` sets how long.
+
 ### Fixed
 
 - On a Linux computer without Liberation Sans, ⌘ and other symbols in

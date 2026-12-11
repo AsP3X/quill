@@ -27,7 +27,13 @@ could not be exported, 2 when the command is wrong.
   --scale N        pixels per unit of the design, 1 to 3 (default 2)
   --fonts DIR      also read the fonts in DIR, before the system's (may be given more than once)
   --strict-fonts   fail a layer whose text is not drawn in the face it asks for
-  --overwrite      replace files that are there already";
+  --overwrite      replace files that are there already
+  --gpu-timeout S  wait at least S seconds for the GPU to draw a picture (default 5; it grows with the
+                   picture, and tenfold on a software adapter)
+
+Shader effects and liquid glass are drawn on a GPU of the export's own, with no window: the adapter
+WGPU_ADAPTER_NAME names (WGPU_BACKEND picks vulkan, gl, dx12 or metal), else the system's, else a software one
+(Mesa's lavapipe or llvmpipe, Windows' WARP). A layer that needs a GPU when there is none fails.";
 
 /// The size of the empty screen the context is given frames for; nothing is drawn on it.
 const SCREEN: [f32; 2] = [1440.0, 900.0];
@@ -46,12 +52,21 @@ struct Asked {
     fonts: Vec<PathBuf>,
     strict_fonts: bool,
     overwrite: bool,
+    gpu_timeout: Option<std::time::Duration>,
 }
 
 /// Reads the words after `quill export`.
 fn parse(args: &[String]) -> Result<Asked, String> {
-    let mut asked =
-        Asked { file: PathBuf::new(), out: PathBuf::new(), select: None, scale: 2, fonts: Vec::new(), strict_fonts: false, overwrite: false };
+    let mut asked = Asked {
+        file: PathBuf::new(),
+        out: PathBuf::new(),
+        select: None,
+        scale: 2,
+        fonts: Vec::new(),
+        strict_fonts: false,
+        overwrite: false,
+        gpu_timeout: None,
+    };
     let (mut file, mut out) = (None, None);
     let mut words = args.iter();
     while let Some(word) = words.next() {
@@ -75,6 +90,11 @@ fn parse(args: &[String]) -> Result<Asked, String> {
             "--fonts" => asked.fonts.push(PathBuf::from(value("a folder")?)),
             "--strict-fonts" => asked.strict_fonts = true,
             "--overwrite" => asked.overwrite = true,
+            "--gpu-timeout" => {
+                let seconds = value("seconds")?;
+                let seconds = seconds.parse::<f64>().ok().filter(|seconds| *seconds > 0.0).ok_or("--gpu-timeout is a number of seconds")?;
+                asked.gpu_timeout = Some(std::time::Duration::try_from_secs_f64(seconds).map_err(|error| format!("--gpu-timeout: {error}"))?);
+            }
             "--help" | "-h" => return Err(String::new()),
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path if file.is_none() => file = Some(PathBuf::from(path)),
@@ -260,6 +280,10 @@ pub fn command(args: &[String]) -> ExitCode {
     };
     let started = Instant::now();
     faces::add_folders(&asked.fonts);
+    crate::gpu::allow_own_device();
+    if let Some(least) = asked.gpu_timeout {
+        crate::gpu::set_patience(least);
+    }
     let drawer = Drawer::new();
     let mut editor = match Editor::open(&asked.file, 1) {
         Ok((editor, said)) => {
@@ -324,7 +348,7 @@ pub fn command(args: &[String]) -> ExitCode {
         "out": asked.out.display().to_string(),
         "scale": asked.scale,
         "pixels_per_point": PER_POINT,
-        "gpu": crate::gpu::ready(),
+        "gpu": gpu_summary(),
         "exported": planned.len() - failed,
         "failed": failed,
         "seconds": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
@@ -332,6 +356,16 @@ pub fn command(args: &[String]) -> ExitCode {
     });
     say(&serde_json::to_string_pretty(&all).unwrap_or_default());
     if failed > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// The GPU in the summary: the adapter a device was made on, why none could be, or `null` when no layer
+/// needed one (none is looked for then).
+fn gpu_summary() -> Value {
+    match (crate::gpu::adapter(), crate::gpu::why_none()) {
+        (Some(adapter), _) => json!({ "name": adapter.name, "backend": adapter.backend, "kind": adapter.kind, "software": adapter.software }),
+        (None, Some(why)) => json!({ "none": why }),
+        (None, None) => Value::Null,
+    }
 }
 
 #[expect(clippy::print_stdout, reason = "the summary of a command typed in a terminal or run by a check")]
