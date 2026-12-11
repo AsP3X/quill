@@ -25,7 +25,9 @@ Draws layers of the design into PNG files in DIR, with no window: every top-leve
 could not be exported, 2 when the command is wrong.
 
   --scale N        pixels per unit of the design, 1 to 3 (default 2)
-  --fonts DIR      also read the fonts in DIR, before the system's (may be given more than once)
+  --fonts DIR      also read the fonts in DIR, before the system's (may be given more than once);
+                   a symbol font in it (Apple Symbols.ttf, seguisym.ttf, DejaVuSans.ttf) draws
+                   letters a face lacks before the system's symbol fonts do
   --strict-fonts   fail a layer whose text is not drawn in the face it asks for
   --overwrite      replace files that are there already
   --cpu-glass      draw liquid glass on the processor even where there is a GPU, to compare the two

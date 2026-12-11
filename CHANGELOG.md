@@ -46,7 +46,9 @@ in the app before they download the update. Write it for them.
   stand-in is now taken from the fonts that say they are fixed-width.
 - **`quill export` says which fonts stood in for others,** down to single
   letters a face lacks (⌘ taken from a symbol font), and `--strict-fonts`
-  refuses such a layer. `--fonts DIR` adds folders of fonts to look in.
+  refuses such a layer. `--fonts DIR` adds folders of fonts to look in; a
+  symbol font in one (Apple Symbols, Segoe UI Symbol, DejaVu Sans) is tried
+  before the system's for letters a face lacks.
 - **`quill export` draws shader effects and liquid glass on a GPU of its
   own,** with no window: the system's, the one `WGPU_ADAPTER_NAME` names, or
   a software one (Mesa's lavapipe or llvmpipe, Windows' WARP) when there is

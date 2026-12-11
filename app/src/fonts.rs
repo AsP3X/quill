@@ -314,11 +314,21 @@ const SYMBOL_FALLBACKS: [&str; 3] = ["/System/Library/Fonts/Apple Symbols.ttf", 
 // Human: Windows says where it is installed in `SystemRoot` (usually `C:\Windows`); a Mac has no such variable,
 // so the bare names are simply not found there.
 fn read(name: &str) -> Option<Vec<u8>> {
-    if name.contains('/') {
+    if name.contains(['/', '\\']) {
         return std::fs::read(name).ok();
     }
     let windows = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir"))?;
     std::fs::read(std::path::Path::new(&windows).join("Fonts").join(name)).ok()
+}
+
+/// The symbol faces to try, in order: those in the folders added with `--fonts` (by the file names of
+/// [`SYMBOL_FALLBACKS`]), then the system's.
+// Human: a folder given with `--fonts` is meant to decide the look, so its symbol font goes ahead of the
+// system's. Before, a Linux export given Apple Symbols still drew ⌘ from DejaVu Sans.
+fn symbol_paths(added: &[PathBuf]) -> Vec<String> {
+    let names = SYMBOL_FALLBACKS.map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path));
+    let given = added.iter().flat_map(|folder| names.map(|name| folder.join(name).to_string_lossy().into_owned()));
+    given.chain(SYMBOL_FALLBACKS.map(str::to_owned)).collect()
 }
 
 /// The interface fonts, from the font files `read` finds: the system's sans-serif in regular, bold and italic
@@ -327,13 +337,18 @@ fn read(name: &str) -> Option<Vec<u8>> {
 // Human: the symbol faces come after the text face in every family. Without a system sans-serif they were
 // added to bold and italic only, and the regular text of a Linux computer without Liberation Sans drew ⌘ as an
 // empty box.
-fn interface_fonts(read: &dyn Fn(&str) -> Option<Vec<u8>>) -> (FontDefinitions, HashMap<String, String>) {
+fn interface_fonts(symbols: &[String], read: &dyn Fn(&str) -> Option<Vec<u8>>) -> (FontDefinitions, HashMap<String, String>) {
     let mut fonts = FontDefinitions::default();
     let mut described: HashMap<String, String> = fonts.font_data.keys().map(|name| (name.clone(), format!("egui's {name}"))).collect();
     let file_name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
     let mut fallback: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    for (n, path) in SYMBOL_FALLBACKS.iter().enumerate() {
+    let mut taken = HashSet::new();
+    for (n, path) in symbols.iter().enumerate() {
+        if taken.contains(&file_name(path)) {
+            continue;
+        }
         if let Some(bytes) = read(path) {
+            taken.insert(file_name(path));
             let name = format!("symbols-{n}");
             fonts.font_data.insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
             described.insert(name.clone(), file_name(path));
@@ -369,7 +384,7 @@ fn interface_fonts(read: &dyn Fn(&str) -> Option<Vec<u8>>) -> (FontDefinitions, 
 
 /// Installs the fonts into `ctx`. Logs once and keeps egui's face when no system font is found.
 pub fn install(ctx: &egui::Context) {
-    let (fonts, described) = interface_fonts(&read);
+    let (fonts, described) = interface_fonts(&symbol_paths(&faces::added_folders()), &read);
     let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     *lock(&BOUND) = Some(Bound {
         definitions: fonts.clone(),
@@ -440,17 +455,37 @@ mod tests {
     fn the_symbol_faces_follow_the_text_face_in_every_family_with_or_without_a_system_font() {
         let symbols = SYMBOL_FALLBACKS[2];
         // A Linux computer with DejaVu Sans and no Liberation Sans: egui's face, then the symbol face.
-        let (fonts, described) = interface_fonts(&|path| (path == symbols).then(|| b"font".to_vec()));
+        let (fonts, described) = interface_fonts(&symbol_paths(&[]), &|path| (path == symbols).then(|| b"font".to_vec()));
         for family in [FontFamily::Proportional, FontFamily::Name(BOLD_FAMILY.into()), FontFamily::Name(ITALIC_FAMILY.into())] {
             assert!(fonts.families.get(&family).is_some_and(|list| list.contains(&"symbols-2".to_owned())), "{family:?}");
         }
         assert_eq!(described.get("symbols-2").map(String::as_str), Some("DejaVuSans.ttf"));
         // With Liberation Sans too, it comes first and the symbol face still follows it.
         let liberation = CANDIDATES[2];
-        let (fonts, _) = interface_fonts(&|path| (path == symbols || liberation.contains(&path)).then(|| b"font".to_vec()));
+        let (fonts, _) = interface_fonts(&symbol_paths(&[]), &|path| (path == symbols || liberation.contains(&path)).then(|| b"font".to_vec()));
         let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
         assert_eq!(regular.first().map(String::as_str), Some("system-regular"));
         assert!(regular.contains(&"symbols-2".to_owned()));
+    }
+
+    #[test]
+    fn a_symbol_font_in_a_folder_given_with_fonts_goes_ahead_of_the_systems_and_is_read_once() {
+        let given = PathBuf::from("/given");
+        let paths = symbol_paths(std::slice::from_ref(&given));
+        let apple = given.join("Apple Symbols.ttf").to_string_lossy().into_owned();
+        assert_eq!(paths.first(), Some(&apple));
+        assert_eq!(paths.len(), 2 * SYMBOL_FALLBACKS.len());
+        // Linux with DejaVu Sans installed and Apple Symbols given: Apple Symbols comes first.
+        let found = |path: &str| (path == apple || path == SYMBOL_FALLBACKS[2]).then(|| b"font".to_vec());
+        let (fonts, described) = interface_fonts(&paths, &found);
+        let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        let symbols: Vec<&str> = regular.iter().filter(|name| name.starts_with("symbols-")).map(String::as_str).collect();
+        assert_eq!(symbols.iter().map(|name| described[*name].as_str()).collect::<Vec<_>>(), ["Apple Symbols.ttf", "DejaVuSans.ttf"]);
+        // The same file in the given folder and the system's is read only from the given folder.
+        let both = |path: &str| (path == apple || path == SYMBOL_FALLBACKS[0]).then(|| b"font".to_vec());
+        let (fonts, _) = interface_fonts(&paths, &both);
+        let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        assert_eq!(regular.iter().filter(|name| name.starts_with("symbols-")).count(), 1);
     }
 
     #[test]

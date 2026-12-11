@@ -209,6 +209,12 @@ pub fn add_folders(more: &[PathBuf]) {
     crate::app::lock(&MORE).extend_from_slice(more);
 }
 
+/// The folders added with [`add_folders`], in the order given.
+#[must_use]
+pub fn added_folders() -> Vec<PathBuf> {
+    crate::app::lock(&MORE).clone()
+}
+
 /// The folders fonts are installed in, on any of the systems the app runs on, after those added.
 fn folders() -> Vec<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
