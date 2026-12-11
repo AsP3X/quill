@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use super::bake::{Grid, Look, Made, REACH, Seen, Shadow, expand, extent, length, sigma};
 use super::{Brush, Builder, Item, Memo, rounded_rect};
+use crate::export::Device;
 use crate::gpu;
 use crate::material::{Lookup, Material, Params};
 use crate::raster::{self, Bitmap, Pixel};
@@ -450,6 +451,8 @@ impl Builder<'_> {
         let key = Self::key(&tag, &grid, &[(&behind, false), (shape, true)], &[left, top, right, bottom], self.background);
         let ground = raster::pixel(self.background);
         let form = pane.form.clone();
+        let layer = super::layer_named(scene);
+        let shaped = params[0].glass && pane.form.is_none();
         let texture = self.baked.texture(self.ctx, key, grid.rect().union(&back.rect()), || {
             let behind = self.plan(&back, &behind, false);
             // A shape without a worked-out edge is cut out with what it paints, at twice the size and halved.
@@ -475,10 +478,22 @@ impl Builder<'_> {
                 });
                 bitmap.blur(blur * back.scale);
                 let behind = Behind { grid: back, bitmap, rim };
+                // Human: glass that can't be bent as the design asks is never drawn frosted without a word: what
+                // drew it is said, and so is why it couldn't be drawn as asked (an export fails with that).
+                let mut drew = Some(if shaped {
+                    ("liquid glass, frosted (its outline is not a box or an ellipse)", Ok(Device::Cpu))
+                } else if glass {
+                    ("liquid glass", Err(format!("{layer}: its liquid glass needs a GPU, and none was found")))
+                } else {
+                    ("frosted material", Ok(Device::Cpu))
+                });
                 if let (Some(program), Some(form)) = (&shader, &form) {
                     match Self::glass(program, &grid, &behind, form, &params) {
-                        Ok(bitmap) => return Made { bitmap, seen },
-                        Err(error) => log::warn!("liquid glass: {error}; drawn frosted instead"),
+                        Ok(bitmap) => return Made { bitmap, seen, drew: Some(("liquid glass", Ok(Device::Gpu))) },
+                        Err(error) => {
+                            log::warn!("liquid glass: {error}; drawn frosted instead");
+                            drew = Some(("liquid glass", Err(format!("{layer}: its liquid glass couldn't be drawn on the GPU: {error}"))));
+                        }
                     }
                 }
                 let cut = painted.map(|painted| {
@@ -486,7 +501,7 @@ impl Builder<'_> {
                     painted.onto(&mut solid);
                     fine.settle(solid)
                 });
-                Made { bitmap: frosted(&grid, &behind, form.as_ref(), cut.as_ref(), &params), seen }
+                Made { bitmap: frosted(&grid, &behind, form.as_ref(), cut.as_ref(), &params), seen, drew }
             }))
         });
         for id in &pane.ids {

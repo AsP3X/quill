@@ -178,6 +178,8 @@ pub(super) struct Baked {
     /// A copy of egui's font picture, with the pass it was taken in and how full the font picture was then
     /// (see [`Builder::letters`]).
     font: RefCell<Option<(u64, f32, Arc<ColorImage>)>>,
+    /// What the pictures made since the last [`Baked::begin_within`] used and where they were drawn.
+    report: RefCell<crate::export::Report>,
 }
 
 /// A picture being made on another thread: where it arrives (`None` when its build was called off before the
@@ -190,6 +192,8 @@ pub(super) struct Made {
     pub bitmap: Bitmap,
     /// What a material's picture found out about what is behind it.
     pub seen: Option<Seen>,
+    /// The effect the picture drew and where, or why it couldn't be drawn as the design asks.
+    pub drew: Option<(&'static str, Result<crate::export::Device, String>)>,
 }
 
 /// The making of one picture: everything it needs is in it, so it can run on any thread.
@@ -197,7 +201,7 @@ pub(super) type Job = Box<dyn FnOnce() -> Made + Send>;
 
 /// A job that makes a plain picture.
 pub(super) fn job(make: impl FnOnce() -> Bitmap + Send + 'static) -> Job {
-    Box::new(move || Made { bitmap: make(), seen: None })
+    Box::new(move || Made { bitmap: make(), seen: None, drew: None })
 }
 
 /// How many pictures are made at the same time: a thread each, one processor left for the window.
@@ -273,6 +277,7 @@ impl Baked {
     pub(super) fn begin_within(&self, cover: Option<Rect>, stop: Option<Arc<AtomicBool>>) {
         self.round.set(self.round.get().wrapping_add(1));
         self.seen.borrow_mut().clear();
+        *self.report.borrow_mut() = crate::export::Report::default();
         self.cover.set(cover);
         self.skipped.set(false);
         self.late.set(false);
@@ -391,7 +396,7 @@ impl Baked {
     pub(super) fn texture_here(&self, ctx: &egui::Context, key: u64, area: Rect, make: impl FnOnce() -> Bitmap) -> TextureId {
         self.texture_from(ctx, key, area, true, || {
             let bitmap = make();
-            Some(Box::new(move || Made { bitmap, seen: None }))
+            Some(Box::new(move || Made { bitmap, seen: None, drew: None }))
         })
     }
 
@@ -464,6 +469,11 @@ impl Baked {
         if let Some(seen) = made.seen {
             self.learned.borrow_mut().insert(key, seen);
         }
+        match made.drew {
+            Some((effect, Ok(device))) => self.tally(effect, device),
+            Some((_, Err(problem))) => self.trouble(problem),
+            None => {}
+        }
         let pixels = Arc::new(made.bitmap.image());
         let handle = ctx.load_texture(format!("effect-{key:016x}"), pixels.clone(), TextureOptions::LINEAR);
         let id = handle.id();
@@ -476,6 +486,30 @@ impl Baked {
         if let Some(found) = self.learned.borrow().get(&key) {
             self.seen.borrow_mut().push(Seen { id: id.to_owned(), ..found.clone() });
         }
+    }
+
+    /// Counts one `effect` drawn on `device`.
+    pub(super) fn tally(&self, effect: &'static str, device: crate::export::Device) {
+        *self.report.borrow_mut().effects.entry((effect, device)).or_default() += 1;
+    }
+
+    /// Notes something that couldn't be drawn as the design asks.
+    pub(super) fn trouble(&self, problem: String) {
+        let mut report = self.report.borrow_mut();
+        if !report.problems.contains(&problem) {
+            report.problems.push(problem);
+        }
+    }
+
+    /// Notes the face and the letters of a text that is drawn.
+    pub(super) fn saw_text(&self, style: &pen_doc::layout::TextStyle) {
+        let mut report = self.report.borrow_mut();
+        report.texts.entry((style.family.clone(), style.weight, style.italic)).or_default().extend(style.content.chars());
+    }
+
+    /// What the pictures made since the build began used, and where they were drawn.
+    pub(super) fn report(&self) -> crate::export::Report {
+        self.report.borrow().clone()
     }
 
     /// What the materials baked so far came to; the list starts anew.
@@ -1015,6 +1049,17 @@ impl Builder<'_> {
         out: &mut Vec<Item>,
     ) {
         let [start, fill_end, own_end] = marks;
+        let tallies = [
+            ("drop shadow", effects.drops.len()),
+            ("inner shadow", effects.inners.len()),
+            ("layer blur", usize::from(effects.layer_blur.is_some())),
+            ("background blur", usize::from(effects.background_blur.is_some())),
+        ];
+        for (effect, count) in tallies {
+            for _ in 0..count {
+                self.baked.tally(effect, crate::export::Device::Cpu);
+            }
+        }
         let kids: Vec<Item> = out.drain(own_end..).collect();
         let strokes: Vec<Item> = out.drain(fill_end..).collect();
         let fills: Vec<Item> = out.drain(start..).collect();
@@ -1139,17 +1184,25 @@ impl Builder<'_> {
             .iter()
             .filter_map(|effect| {
                 let url = effect.get("url").and_then(Value::as_str).unwrap_or("");
-                let path = images::resolve(self.folder, url)?;
+                let Some(path) = images::resolve(self.folder, url) else {
+                    self.baked.trouble(format!("{}: its shader effect names no file it can find: \"{url}\"", super::layer_named(scene)));
+                    return None;
+                };
                 match shader::load(&path) {
                     Ok(program) => Some((program, effect)),
                     Err(error) => {
                         log::warn!("shader effect: {}: {error}", path.display());
+                        self.baked.trouble(format!("{}: its shader effect {} can't be used: {error}", super::layer_named(scene), path.display()));
                         None
                     }
                 }
             })
             .collect();
         if passes.is_empty() {
+            return None;
+        }
+        if !gpu::ready() {
+            self.baked.trouble(format!("{}: its shader effect needs a GPU, and none was found", super::layer_named(scene)));
             return None;
         }
         let variable = |name: &str| self.vars.lookup(name, &scene.theme).cloned();
@@ -1203,8 +1256,14 @@ impl Builder<'_> {
             for (program, effect) in &passes {
                 let block = |maps: &[SamplerMap]| program.block([left, bottom, grid.scale, 0.0], maps, |uniform| value(effect, uniform));
                 match self.pass(program, &sources(program, effect), &object, background.as_deref(), on_node, &block) {
-                    Ok(drawn) => object = drawn,
-                    Err(error) => log::warn!("shader effect: {error}"),
+                    Ok(drawn) => {
+                        object = drawn;
+                        self.baked.tally("shader", crate::export::Device::Gpu);
+                    }
+                    Err(error) => {
+                        log::warn!("shader effect: {error}");
+                        self.baked.trouble(format!("{}: its shader effect couldn't run on the GPU: {error}", super::layer_named(scene)));
+                    }
                 }
             }
             object
@@ -1340,6 +1399,7 @@ impl Builder<'_> {
         if text.style.content.is_empty() || text.style.size * z < 1.0 {
             return Vec::new();
         }
+        self.baked.saw_text(&text.style);
         // Human: text larger than the font atlas holds is laid out smaller and its triangles are scaled up
         // (see `glyph_scale`); a poster's headline must not vanish from the picture of it.
         let (laid, grow) = glyph_scale(text.style.size, z, per_point, true);

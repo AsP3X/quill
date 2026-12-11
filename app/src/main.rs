@@ -3,6 +3,7 @@
 //! `quill [FILE.quill|FILE.pen]... [--screenshot OUT.png [--dark] [--sidebar VIEW] [--settings PAGE] [--select LAYER] [--points] [--find TEXT] [--attach FILE]... [--actions] [--generate-image] [--activity] [--update-prompt] [--update-required] [--update-collapsed] [--update-download [PERCENT]] [--home] [--welcome [SECONDS]] [--export FILE]]`
 //! `quill [--background] [--private] [--no-update-check] [--update-download [PERCENT]] [--welcome] [--assistant ID] [--ask MESSAGE] [FILE.quill|FILE.pen]...` opens the window behind what the user is doing.
 //! `quill mcp` connects an AI client to the running app (Model Context Protocol over standard input and output).
+//! `quill export FILE --out DIR [...]` draws a design's layers into PNG files with no window (`headless`).
 
 // Human: on Windows a shipped (release) build is a window app: started from the Start menu or the Explorer it
 // opens no black terminal window beside its own. `quill mcp` still talks through the pipes its client
@@ -31,6 +32,7 @@ mod fonts;
 mod fuzzy;
 mod glass_check;
 mod gpu;
+mod headless;
 mod icons;
 mod ideas;
 mod imagery;
@@ -87,6 +89,7 @@ const SAMPLES: u16 = 4;
 // the square. Quill.app has the same picture as its own icon; this one is for a Quill started without it.
 const ICON: &[u8] = if cfg!(target_os = "macos") { include_bytes!("../assets/icon-macos.png") } else { include_bytes!("../assets/icon.png") };
 const USAGE: &str = "usage: quill [FILE.quill|FILE.pen]... [--screenshot OUT.png [--dark] [--sidebar VIEW] [--settings PAGE] [--select LAYER] [--points] [--find TEXT] [--attach FILE]... [--actions] [--generate-image] [--activity] [--update-prompt] [--update-required] [--update-collapsed] [--update-download [PERCENT]] [--home] [--welcome [SECONDS]] [--export FILE]]\n       quill [--background] [--private] [--no-update-check] [--update-download [PERCENT]] [--welcome] [--assistant ID] [--ask MESSAGE] [FILE.quill|FILE.pen]...\n       quill mcp
+       quill export FILE.quill|FILE.pen --out DIR [--select ID[,ID...]] [--scale 1-3] [--fonts DIR]... [--strict-fonts] [--overwrite]
        quill skills [show NAME [FILE] | install [--project DIR | --dir DIR]]";
 
 fn main() -> ExitCode {
@@ -95,6 +98,10 @@ fn main() -> ExitCode {
     // to the running app (and starts it when it isn't running).
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         return link::bridge();
+    }
+    // Human: `quill export` draws a design into files and ends: no window, no event loop, no display.
+    if std::env::args().nth(1).as_deref() == Some("export") {
+        return headless::command(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     // Human: `quill skills` lists the skills and writes them where AI clients look for skills; no window.
     if std::env::args().nth(1).as_deref() == Some("skills") {

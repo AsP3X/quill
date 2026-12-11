@@ -7,6 +7,30 @@ What changed in each version of Quill (it had another name up to 0.3.28). The fo
 The section of a version is that release's notes, and it is what people read
 in the app before they download the update. Write it for them.
 
+## [Unreleased]
+
+### Added
+
+- **`quill export` makes PNG files without a window.** `quill export
+  design.quill --out shots` draws every top-level layer (or those
+  `--select` names) into a PNG file of its own, named after the layer, and
+  prints a summary in JSON: each file's size, every font that stood in for
+  another, and which effects were drawn on the GPU or the processor. It
+  needs no screen, so checks and CI can run it, and it ends with an error
+  when a layer couldn't be exported.
+
+### Changed
+
+- **An export looks the same on every screen.** Files are drawn as a Mac's
+  sharp screen shows them, whichever screen Quill is on, and an export
+  from the app, from an AI client and from `quill export` come out
+  identical.
+- **An export never leaves out an effect without saying so.** A layer whose
+  shader effect or liquid glass can't be drawn is not exported, and the
+  message names the layer.
+- **`--screenshot --export` waits for the export** and ends with an error
+  when it failed.
+
 ## [0.5.0] - 2026-12-03
 
 Quill now uses its own name everywhere, and moves what older versions left

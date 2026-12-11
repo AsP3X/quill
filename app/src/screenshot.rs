@@ -19,13 +19,35 @@ pub struct Job {
     frames: u64,
     requested: bool,
     slot: ShotSlot,
+    /// The export asked for with the picture (`--export`).
+    export: Exporting,
+}
+
+/// Where the export asked for with a picture is.
+enum Exporting {
+    /// None was asked for.
+    No,
+    /// It is being made; the picture waits for it.
+    Waiting,
+    /// It is done, and this is how it went.
+    Done(Result<(), String>),
 }
 
 impl Job {
     /// A screenshot to be saved at `path`.
     #[must_use]
     pub fn new(path: PathBuf) -> Job {
-        Job { path, frames: 0, requested: false, slot: Arc::new(Mutex::new(None)) }
+        Job { path, frames: 0, requested: false, slot: Arc::new(Mutex::new(None)), export: Exporting::No }
+    }
+
+    /// Makes the picture wait for an export (`--export`), which [`Job::exported`] says is done.
+    pub fn wait_for_export(&mut self) {
+        self.export = Exporting::Waiting;
+    }
+
+    /// Says how the export went: the run ends with a failure when it failed.
+    pub fn exported(&mut self, how: Result<(), String>) {
+        self.export = Exporting::Done(how);
     }
 
     /// Called every frame: keeps frames coming, asks for the picture, saves it and quits.
@@ -36,7 +58,10 @@ impl Job {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(OFF_SCREEN[0], OFF_SCREEN[1])));
         }
         self.frames += 1;
-        if !self.requested && self.frames >= FRAMES_BEFORE_SHOT {
+        // Human: the run ends once the picture is saved; an export asked for with it is waited for, however
+        // many frames it takes.
+        let exporting = matches!(self.export, Exporting::Waiting);
+        if !self.requested && !exporting && self.frames >= FRAMES_BEFORE_SHOT {
             self.requested = true;
             log::info!("screenshot: the window is at {:?}", ctx.input(|i| i.viewport().outer_rect));
             let slot = self.slot.clone();
@@ -48,17 +73,27 @@ impl Job {
         }
         let image = lock(&self.slot).take();
         if let Some(image) = image {
-            let code = match write_png(&self.path, &image) {
+            let mut code = match write_png(&self.path, &image) {
                 Ok(()) => 0,
                 Err(e) => {
-                    log::error!("screenshot: {}: {e}", self.path.display());
+                    complain(&format!("screenshot: {}: {e}", self.path.display()));
                     1
                 }
             };
+            if let Exporting::Done(Err(error)) = &self.export {
+                complain(&format!("export: {error}"));
+                code = 1;
+            }
             // Human: the picture is the whole job; leave at once instead of going through the quit path.
             std::process::exit(code);
         }
     }
+}
+
+/// Says what went wrong on the terminal that started the run.
+#[expect(clippy::print_stderr, reason = "a run that takes a picture and ends tells the terminal that started it what failed")]
+fn complain(message: &str) {
+    eprintln!("{message}");
 }
 
 /// Writes an egui picture as an 8-bit RGBA PNG.

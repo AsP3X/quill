@@ -1119,10 +1119,25 @@ impl DisplayList {
         ctx: &egui::Context,
         folder: Option<&std::path::Path>,
     ) -> Option<crate::export::Picture> {
+        self.snapshot_reported(scenes, scale, vars, ctx, folder).map(|(picture, _)| picture)
+    }
+
+    /// [`DisplayList::snapshot`], with what drawing it used: the faces of its text, its effects and where each
+    /// was drawn, and what couldn't be drawn as the design asks.
+    // Agent: MAIN-THREAD, as `snapshot`.
+    pub fn snapshot_reported(
+        &self,
+        scenes: &[&SceneNode],
+        scale: f32,
+        vars: Vars<'_>,
+        ctx: &egui::Context,
+        folder: Option<&std::path::Path>,
+    ) -> Option<(crate::export::Picture, crate::export::Report)> {
         let baked = bake::Baked::default();
         baked.begin();
         let works = crate::app::lock(&self.works);
-        Self::builder(scale, vars, ctx, folder, &works.images, &baked).snapshot(scenes)
+        let picture = Self::builder(scale, vars, ctx, folder, &works.images, &baked).snapshot(scenes)?;
+        Some((picture, baked.report()))
     }
 
     /// [`DisplayList::snapshot`] for measuring: the picture with where it lies and what its materials came to.
@@ -2562,6 +2577,27 @@ impl FaceChoice {
     /// This choice while it still holds, or the choice as the faces are now.
     fn now(&self, style: &TextStyle) -> std::borrow::Cow<'_, FaceChoice> {
         if self.as_of == crate::fonts::changes() { std::borrow::Cow::Borrowed(self) } else { std::borrow::Cow::Owned(FaceChoice::of(style)) }
+    }
+}
+
+/// A layer as a message names it: its name and its id.
+fn layer_named(scene: &SceneNode) -> String {
+    format!("layer \"{}\" ({})", scene.node.display_name(), scene.id)
+}
+
+/// Text measurement for the layout, with the fonts `ctx` draws with: the size of a text in document units.
+// Human: egui places letters on whole pixels of the screen `ctx` is for, so a text measures a hair otherwise
+// on a screen of one pixel a point than on one of two; a file is laid out with a context of its own for two.
+// Agent: lays the text out through `ctx`; on any thread.
+pub fn measure_text(ctx: &egui::Context) -> impl Fn(&TextStyle) -> (f32, f32) + '_ {
+    move |style| {
+        if style.content.is_empty() {
+            return (0.0, style.line_px.unwrap_or(style.size * 1.2));
+        }
+        let job = text_job(style, Color32::WHITE, 1.0);
+        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let size = galley.size();
+        (size.x, size.y)
     }
 }
 

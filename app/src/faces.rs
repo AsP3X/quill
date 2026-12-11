@@ -170,10 +170,19 @@ fn faces_in(file: &mut (impl Read + Seek), path: &Path) -> Vec<(String, Face)> {
     found
 }
 
-/// The folders fonts are installed in, on any of the systems the app runs on.
+/// Folders to read fonts from besides the system's (`quill export --fonts DIR`), looked into first.
+static MORE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Reads the fonts in `more` too, before the system's. Only fonts read for the first time take it up: call
+/// it before anything asks for a face.
+pub fn add_folders(more: &[PathBuf]) {
+    crate::app::lock(&MORE).extend_from_slice(more);
+}
+
+/// The folders fonts are installed in, on any of the systems the app runs on, after those added.
 fn folders() -> Vec<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let mut all = Vec::new();
+    let mut all = crate::app::lock(&MORE).clone();
     all.extend(var("SystemRoot").or_else(|| var("windir")).map(|windows| windows.join("Fonts")));
     all.extend(var("LOCALAPPDATA").map(|local| local.join("Microsoft").join("Windows").join("Fonts")));
     all.extend(["/System/Library/Fonts", "/Library/Fonts", "/usr/share/fonts", "/usr/local/share/fonts"].map(PathBuf::from));

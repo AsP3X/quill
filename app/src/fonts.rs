@@ -149,6 +149,47 @@ pub fn sync(ctx: &egui::Context) -> bool {
     true
 }
 
+/// Text that is not drawn in the face it asks for: a family stood in for, a weight or slant the family
+/// lacks, or letters taken from another font.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Substitution {
+    /// The family the text asks for.
+    pub family: String,
+    /// The weight it asks for.
+    pub weight: u16,
+    /// Whether it asks for an italic.
+    pub italic: bool,
+    /// What it is drawn in instead.
+    pub drawn: String,
+    /// Why, in a few words.
+    pub why: String,
+}
+
+/// What of `texts` (each face asked for with the characters set in it) is not drawn as asked.
+// Human: a file must never pass for the design when its text is set in another face: every stand-in is said.
+#[must_use]
+pub fn substitutions(texts: &std::collections::BTreeMap<(String, u16, bool), std::collections::BTreeSet<char>>) -> Vec<Substitution> {
+    let mut found = Vec::new();
+    for (family, weight, italic) in texts.keys() {
+        let said = |drawn: String, why: String| Substitution { family: family.clone(), weight: *weight, italic: *italic, drawn, why };
+        if !faces::installed(family) {
+            let drawn = faces::shown_as(family).map_or_else(|| "the interface font".to_owned(), str::to_owned);
+            found.push(said(drawn, "the family is not installed".to_owned()));
+        } else if let Some(short) = faces::falls_short(family, *weight, *italic) {
+            found.push(said(family.clone(), format!("the family {short}")));
+        }
+    }
+    found
+}
+
+/// Gives `ctx` the fonts the app's own context has: the interface's and every face of a design handed to it.
+// Human: the faces a design's text is drawn in are chosen for all contexts at once (`choose`); another
+// context draws them only when it has been given them too.
+pub fn mirror(ctx: &egui::Context) {
+    let definitions = lock(&BOUND).as_ref().map(|bound| bound.definitions.clone()).unwrap_or_default();
+    ctx.set_fonts(definitions);
+}
+
 /// A whole number of `N` bytes at `at` in a font file, most significant byte first.
 fn bytes_at<const N: usize>(file: &[u8], at: usize) -> Option<[u8; N]> {
     file.get(at..at.checked_add(N)?)?.try_into().ok()

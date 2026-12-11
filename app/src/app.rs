@@ -567,16 +567,25 @@ impl App {
             if let (true, Some(editor)) = (launch.activity, app.tabs.first_mut()) {
                 editor.activity.posed = true;
             }
-            if let (Some(target), Some(editor)) = (launch.export, app.tabs.first_mut()) {
-                if editor.selection.is_empty() {
-                    editor.selection = editor.doc.children.iter().map(|node| node.id.clone()).collect();
+            let mut job = screenshot::Job::new(path);
+            match (launch.export, app.tabs.first_mut()) {
+                (Some(target), Some(editor)) => {
+                    if editor.selection.is_empty() {
+                        editor.selection = editor.doc.children.iter().map(|node| node.id.clone()).collect();
+                    }
+                    let ending = target.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+                    let format = crate::export::Format::ALL
+                        .into_iter()
+                        .find(|f| ending.as_deref() == Some(f.extension()))
+                        .unwrap_or(crate::export::Format::Png);
+                    app.exports.waiting = Some((target, crate::export::Options { format, scale: 2, ..Default::default() }));
+                    job.wait_for_export();
                 }
-                let ending = target.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
-                let format =
-                    crate::export::Format::ALL.into_iter().find(|f| ending.as_deref() == Some(f.extension())).unwrap_or(crate::export::Format::Png);
-                app.exports.waiting = Some((target, crate::export::Options { format, scale: 2, ..Default::default() }));
+                // Human: an export asked for without a document that opened fails the run instead of being left out.
+                (Some(target), None) => job.exported(Err(format!("{}: no document was opened to export", target.display()))),
+                (None, _) => {}
             }
-            app.screenshot = Some(screenshot::Job::new(path));
+            app.screenshot = Some(job);
         } else {
             let restore: Vec<PathBuf> = if launch.private { Vec::new() } else { app.prefs.get().files.tabs.iter().map(PathBuf::from).collect() };
             for path in restore.iter().chain(&launch.files) {
@@ -1063,11 +1072,13 @@ impl App {
         let target = if target.extension().is_none() { target.with_extension(options.format.extension()) } else { target };
         // Human: the run that makes one picture and ends has nobody to show progress to, and must have its
         // file before it ends: it is made here and now.
-        if self.screenshot.is_some() {
-            let said = match crate::export::run(self.canvas.list(), editor, ctx, options, &target) {
+        if let Some(job) = &mut self.screenshot {
+            let how = crate::export::run(editor, options, &target);
+            let said = match &how {
                 Ok(()) => format!("Exported {}", target.display()),
                 Err(error) => format!("Couldn't export: {error}"),
             };
+            job.exported(how);
             self.say(said);
             return;
         }
@@ -2666,15 +2677,7 @@ fn canvas_options(prefs: &Prefs) -> canvas::Options {
 
 /// Text measurement for the layout, with the same fonts the canvas draws with.
 fn text_measure(ctx: &egui::Context) -> impl Fn(&pen_doc::layout::TextStyle) -> (f32, f32) + '_ {
-    move |style| {
-        if style.content.is_empty() {
-            return (0.0, style.line_px.unwrap_or(style.size * 1.2));
-        }
-        let job = crate::render::text_job(style, Color32::WHITE, 1.0);
-        let galley = ctx.fonts_mut(|f| f.layout_job(job));
-        let size = galley.size();
-        (size.x, size.y)
-    }
+    crate::render::measure_text(ctx)
 }
 
 /// Nodes from clipboard text this app wrote.

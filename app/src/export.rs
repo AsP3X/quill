@@ -67,6 +67,44 @@ impl Format {
     }
 }
 
+/// Screen pixels a point that every export is drawn for, whatever screen it is made on.
+// Human: text is laid out on whole pixels of the screen it is drawn for, so a file made on a screen of one
+// pixel a point came out a hair different from one made on a Mac's screen of two. Every file is now drawn
+// for two, which is what a Mac shows.
+pub const PER_POINT: f32 = 2.0;
+
+/// Where an effect was drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Device {
+    /// On the processor.
+    Cpu,
+    /// On the graphics card (or a software one standing in for it).
+    Gpu,
+}
+
+impl Device {
+    /// Its name in a summary.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Device::Cpu => "cpu",
+            Device::Gpu => "gpu",
+        }
+    }
+}
+
+/// What drawing a picture for a file used: for the summary `quill export` prints, and to refuse a file
+/// that couldn't be drawn as the design asks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    /// Each face text asked for (family, weight, italic), with the characters set in it.
+    pub texts: std::collections::BTreeMap<(String, u16, bool), std::collections::BTreeSet<char>>,
+    /// How many times each effect was drawn, by its name and where.
+    pub effects: std::collections::BTreeMap<(&'static str, Device), usize>,
+    /// What couldn't be drawn as the design asks, each naming its layer; an export with any fails.
+    pub problems: Vec<String>,
+}
+
 /// JPEG quality: High, Medium and Low (95, 75, 50).
 pub const QUALITIES: [(&str, u8); 3] = [("High", 95), ("Medium", 75), ("Low", 50)];
 /// The scales a picture can be exported at (1x, 2x, 3x).
@@ -214,7 +252,7 @@ fn pdf(pages: &[Page]) -> Vec<u8> {
 }
 
 /// A layer's name as a file name: without the characters a file system refuses.
-fn file_stem(name: &str) -> String {
+pub(crate) fn file_stem(name: &str) -> String {
     let clean: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') || c.is_control() { '-' } else { c }).collect();
     let clean = clean.trim().trim_matches('.').to_owned();
     if clean.is_empty() { "Layer".to_owned() } else { clean.chars().take(80).collect() }
@@ -251,15 +289,17 @@ pub fn suggested_name(editor: &Editor, options: Options) -> String {
     format!("{}.{}", file_stem(&name), options.format.extension())
 }
 
-/// Exports the selected layers of `editor` (or all of them, with nothing selected) together into the file
-/// `target`, here and now.
+/// Exports the selected layers of `editor` to the file `target`, here and now, with selected nothing
+/// meaning every layer.
 ///
 /// # Errors
-/// A sentence when nothing can be exported, the picture would be too large, or the file can't be written.
+/// A sentence when nothing can be exported, the picture would be too large or couldn't be drawn as the
+/// design asks, or the file can't be written.
 // Human: for the run that makes one picture and ends (`--export`), which has nobody to show progress to.
 // Agent: BLOCKS while drawing and writing; replaces a file that is there.
-pub fn run(list: &DisplayList, editor: &Editor, ctx: &egui::Context, options: Options, target: &Path) -> Result<(), String> {
-    Job::of(editor, options, target.to_path_buf(), true)?.make(list, ctx, &AtomicBool::new(false)).map(|_| ())
+pub fn run(editor: &Editor, options: Options, target: &Path) -> Result<(), String> {
+    let job = Job::of(editor, options, target.to_path_buf(), true)?;
+    crate::headless::with_file_context(|files| job.make(&DisplayList::default(), files, &AtomicBool::new(false))).map(|_| ())
 }
 
 /// An export, taken from the document so that a thread of its own can make it: the layers as they are laid
@@ -268,12 +308,27 @@ pub fn run(list: &DisplayList, editor: &Editor, ctx: &egui::Context, options: Op
 // in a file as large as the box around them all, without what lies between them unselected.
 pub struct Job {
     layers: Vec<SceneNode>,
+    /// The document and what was selected in it, to lay the layers out again in the context that draws
+    /// them; `None` when they were laid out there already.
+    again: Option<(pen_doc::model::Document, Vec<String>)>,
     variables: Option<serde_json::Map<String, serde_json::Value>>,
     folder: Option<PathBuf>,
     options: Options,
     target: PathBuf,
     /// Whether a file that is there may be replaced (the user said so in the save dialog; a model never may).
     replace: bool,
+}
+
+/// An export that didn't fail: how it ended, the picture's size in pixels (for the picture formats and a
+/// PDF drawn as one), and what drawing it used.
+#[derive(Debug)]
+pub struct Made {
+    /// How it ended.
+    pub ended: Ended,
+    /// Width and height of the picture, when one was drawn.
+    pub size: Option<(usize, usize)>,
+    /// What drawing it used.
+    pub report: Report,
 }
 
 /// How an export that didn't fail ended.
@@ -287,16 +342,45 @@ pub enum Ended {
 
 impl Job {
     /// The export of the selected layers of `editor` (or all of them, with nothing selected) to `target`.
+    /// The layers are laid out again in the context that draws them.
     ///
     /// # Errors
     /// A sentence when there is nothing to export.
-    // Agent: COPIES the layers to export; the document can change afterwards.
+    // Agent: COPIES the layers to export, and the document to lay them out again; it can change afterwards.
     pub fn of(editor: &Editor, options: Options, target: PathBuf, replace: bool) -> Result<Job, String> {
         let layers: Vec<SceneNode> = layers(editor).into_iter().cloned().collect();
         if layers.is_empty() {
             return Err("There is nothing to export.".to_owned());
         }
-        Ok(Job { layers, variables: editor.doc.variables.clone(), folder: editor.folder().map(Path::to_path_buf), options, target, replace })
+        Ok(Job {
+            layers,
+            again: Some((editor.doc.clone(), editor.selection.clone())),
+            variables: editor.doc.variables.clone(),
+            folder: editor.folder().map(Path::to_path_buf),
+            options,
+            target,
+            replace,
+        })
+    }
+
+    /// This export with the layers as they were taken: the editor was laid out in the context that draws them.
+    #[must_use]
+    pub fn laid_out_already(self) -> Job {
+        Job { again: None, ..self }
+    }
+
+    /// The layers laid out by `ctx`, the context that draws them.
+    // Human: the window lays a design out for its own screen and with its own history, and a file made from
+    // that came out a hair different from one `quill export` made (letters' edges, up to a fifth of their
+    // shade). A file is laid out and drawn in a context of its own instead (`headless::with_file_context`),
+    // for a screen of [`PER_POINT`] pixels a point, and comes out the same from the app and from the command.
+    // Agent: lays text out through `ctx`; on any thread.
+    fn laid_out(&self, ctx: &egui::Context) -> std::borrow::Cow<'_, [SceneNode]> {
+        let Some((doc, selection)) = &self.again else { return std::borrow::Cow::Borrowed(&self.layers) };
+        let mut editor = Editor::new(doc.clone(), None, 1);
+        editor.selection.clone_from(selection);
+        editor.refresh(&crate::render::measure_text(ctx));
+        std::borrow::Cow::Owned(layers(&editor).into_iter().cloned().collect())
     }
 
     /// Draws the layers and writes the file, unless `stop` is set before the file is put in its place.
@@ -309,13 +393,44 @@ impl Job {
     // Agent: BLOCKS while drawing and writing (drawing text needs the egui context, a clone of which works
     // on any thread). WRITES `target` through `craft_atomic`, or nothing.
     pub fn make(&self, list: &DisplayList, ctx: &egui::Context, stop: &AtomicBool) -> Result<Ended, String> {
+        self.make_reported(list, ctx, stop, &|_| Ok(())).map(|made| made.ended)
+    }
+
+    /// [`Job::make`], with the size of the picture and what drawing it used. `vet` looks at what drawing it
+    /// used before the file is written, and keeps it from being written with a sentence.
+    ///
+    /// # Errors
+    /// A sentence when the picture would be too large, couldn't be drawn as the design asks (each problem
+    /// naming its layer), `vet` refuses it, or the file can't be written.
+    // Agent: as `make`.
+    pub fn make_reported(
+        &self,
+        list: &DisplayList,
+        ctx: &egui::Context,
+        stop: &AtomicBool,
+        vet: &dyn Fn(&Report) -> Result<(), String>,
+    ) -> Result<Made, String> {
         let stopped = || stop.load(Ordering::Relaxed);
-        let (layers, options): (Vec<&SceneNode>, Options) = (self.layers.iter().collect(), self.options);
+        let laid = self.laid_out(ctx);
+        let (layers, options): (Vec<&SceneNode>, Options) = (laid.iter().collect(), self.options);
         let (vars, folder) = (Vars::of(self.variables.as_ref()), self.folder.as_deref());
-        let draw =
-            |scale: f32| list.snapshot(&layers, scale, vars, ctx, folder).ok_or_else(|| "The layers are empty or too large to export.".to_owned());
+        let report = std::cell::RefCell::new(Report::default());
+        let size = std::cell::Cell::new(None);
+        let draw = |scale: f32| {
+            let (picture, drawn) =
+                list.snapshot_reported(&layers, scale, vars, ctx, folder).ok_or_else(|| "The layers are empty or too large to export.".to_owned())?;
+            // Human: a picture that lacks what the design asks for is not written: the file would pass for
+            // the design while it isn't.
+            if !drawn.problems.is_empty() {
+                return Err(drawn.problems.join("; "));
+            }
+            vet(&drawn)?;
+            size.set(Some((picture.w, picture.h)));
+            *report.borrow_mut() = drawn;
+            Ok(picture)
+        };
         if stopped() {
-            return Ok(Ended::Cancelled);
+            return Ok(Made { ended: Ended::Cancelled, size: None, report: Report::default() });
         }
         let bytes = match options.format {
             // Human: a PDF is vectors and real text wherever a PDF can say what the design shows; a design with a
@@ -333,15 +448,17 @@ impl Job {
             Format::Png | Format::Jpeg | Format::WebP => {
                 let picture = draw(f32::from(options.scale.max(1)))?;
                 if stopped() {
-                    return Ok(Ended::Cancelled);
+                    return Ok(Made { ended: Ended::Cancelled, size: None, report: Report::default() });
                 }
                 picture.encode(options.format, options.quality)?
             }
         };
-        put(&self.target, &bytes, self.replace, stop)
+        let ended = put(&self.target, &bytes, self.replace, stop)?;
+        Ok(Made { ended, size: size.get(), report: report.into_inner() })
     }
 
-    /// Starts making the export on a thread of its own, which tells `ctx` to draw again when it is done.
+    /// Starts making the export on a thread of its own, with the context files are drawn with, and tells
+    /// `ctx` (the window's) to draw again when it is done.
     ///
     /// # Errors
     /// A sentence when no thread could be started.
@@ -354,7 +471,7 @@ impl Job {
         let (send, arrives) = mpsc::channel();
         let (wake, called_off, target) = (ctx.clone(), stop.clone(), self.target.clone());
         let work = move || {
-            let ended = self.make(&DisplayList::default(), &wake, &called_off);
+            let ended = crate::headless::with_file_context(|files| self.make(&DisplayList::default(), files, &called_off));
             // Whoever started it may be gone (the app is closing); then nobody takes the answer.
             let _unheard = send.send(ended);
             wake.request_repaint();
