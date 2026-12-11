@@ -30,6 +30,17 @@ in the app before they download the update. Write it for them.
   message names the layer.
 - **`--screenshot --export` waits for the export** and ends with an error
   when it failed.
+- **A fixed-width font that isn't installed gets a fixed-width stand-in.**
+  Text in Menlo on a computer without it was drawn in a sans-serif; a
+  stand-in is now taken from the fonts that say they are fixed-width.
+- **`quill export` says which fonts stood in for others,** down to single
+  letters a face lacks (⌘ taken from a symbol font), and `--strict-fonts`
+  refuses such a layer. `--fonts DIR` adds folders of fonts to look in.
+
+### Fixed
+
+- On a Linux computer without Liberation Sans, ⌘ and other symbols in
+  regular text were drawn as empty boxes.
 
 ## [0.5.0] - 2026-12-03
 

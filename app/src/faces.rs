@@ -50,8 +50,35 @@ const NOT_FOR_TEXT: [&str; 22] = [
 const SANS: [&str; 7] = ["Inter", "Segoe UI", "Helvetica Neue", "Helvetica", "Arial", "Liberation Sans", "DejaVu Sans"];
 /// What stands in for a serif family that isn't installed.
 const SERIF: [&str; 5] = ["Georgia", "Times New Roman", "Times", "Liberation Serif", "DejaVu Serif"];
-/// What stands in for a fixed-width family that isn't installed.
-const MONO: [&str; 6] = ["Cascadia Code", "Consolas", "SF Mono", "Menlo", "Liberation Mono", "DejaVu Sans Mono"];
+/// What stands in for a fixed-width family that isn't installed, first match wins; after these, any installed
+/// family whose font says it is fixed-width.
+const MONO: [&str; 7] = ["Cascadia Code", "Consolas", "SF Mono", "Menlo", "JetBrains Mono", "Liberation Mono", "DejaVu Sans Mono"];
+/// Fixed-width families by name, in small letters: a family that isn't installed can't be asked whether it is
+/// one, so these and names with "mono", "code" or "courier" in them are taken for fixed-width.
+const KNOWN_MONO: [&str; 22] = [
+    "menlo",
+    "monaco",
+    "sf mono",
+    "consolas",
+    "courier",
+    "courier new",
+    "andale mono",
+    "lucida console",
+    "fira code",
+    "fira mono",
+    "jetbrains mono",
+    "source code pro",
+    "ibm plex mono",
+    "roboto mono",
+    "ubuntu mono",
+    "inconsolata",
+    "hack",
+    "cascadia code",
+    "cascadia mono",
+    "pt mono",
+    "iosevka",
+    "geist mono",
+];
 
 /// One face: a family in one weight, upright or italic.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +93,8 @@ pub struct Face {
     pub italic: bool,
     /// For a variable font: the lightest and the heaviest weight it can take.
     pub weights: Option<(f32, f32)>,
+    /// Whether the font says all its letters are as wide (its `post` table's `isFixedPitch`).
+    pub fixed: bool,
 }
 
 /// A family and its faces.
@@ -163,7 +192,8 @@ fn faces_in(file: &mut (impl Read + Seek), path: &Path) -> Vec<(String, Face)> {
             let weight = u16_at(&os2, 4).filter(|weight| (1..=1000).contains(weight)).unwrap_or(400);
             let italic = u16_at(&os2, 62).is_some_and(|selection| selection & 1 == 1);
             let weights = table(file, &records, *b"fvar", 4096).and_then(|fvar| weight_range(&fvar));
-            Some((family, Face { path: path.to_owned(), index, weight, italic, weights }))
+            let fixed = table(file, &records, *b"post", 16).and_then(|post| u32_at(&post, 12)).is_some_and(|pitch| pitch != 0);
+            Some((family, Face { path: path.to_owned(), index, weight, italic, weights, fixed }))
         })();
         found.extend(face);
     }
@@ -264,18 +294,32 @@ pub fn installed(name: &str) -> bool {
     families().contains_key(&name.trim().to_lowercase())
 }
 
-/// The families that stand in for `name` when it isn't installed, by what kind of face its name says it is.
-fn stand_ins(name: &str) -> &'static [&'static str] {
-    let name = name.to_lowercase();
-    if name.contains("mono") || name.contains("code") || name.contains("courier") {
-        &MONO
-    } else if (name.contains("serif") && !name.contains("sans"))
-        || ["georgia", "times", "garamond", "playfair", "merriweather", "lora"].iter().any(|serif| name.contains(serif))
-    {
-        &SERIF
-    } else {
-        &SANS
+/// Whether a family that isn't installed is taken for a fixed-width one, by its name.
+#[must_use]
+pub fn looks_fixed(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    KNOWN_MONO.contains(&name.as_str()) || name.contains("mono") || name.contains("code") || name.contains("courier")
+}
+
+/// The installed family that stands in for `name`, which isn't installed: one of the stand-ins for the kind
+/// of face its name says it is. A fixed-width one is a family whose font says it is fixed-width: one of
+/// [`MONO`] first, else any; with none installed, a sans-serif stands in.
+// Human: "Menlo" says nothing of being fixed-width in its name, and drawn in a sans-serif its columns no
+// longer line up; and a family named like a fixed-width one is only taken when its font says it is one.
+fn stand_in<'a>(name: &str, families: &'a BTreeMap<String, Family>) -> Option<&'a Family> {
+    let listed = |names: &[&str]| names.iter().find_map(|stand_in| families.get(&stand_in.to_lowercase()));
+    let lower = name.to_lowercase();
+    if looks_fixed(name) {
+        let fixed = |family: &&Family| family.faces.iter().any(|face| face.fixed);
+        let mono = MONO.iter().find_map(|stand_in| families.get(&stand_in.to_lowercase()).filter(fixed)).or_else(|| families.values().find(fixed));
+        return mono.or_else(|| listed(&SANS));
     }
+    if (lower.contains("serif") && !lower.contains("sans"))
+        || ["georgia", "times", "garamond", "playfair", "merriweather", "lora"].iter().any(|serif| lower.contains(serif))
+    {
+        return listed(&SERIF);
+    }
+    listed(&SANS)
 }
 
 /// The installed face to draw text of the family `name` at `weight` in: the family's own face nearest to the
@@ -284,7 +328,7 @@ fn stand_ins(name: &str) -> &'static [&'static str] {
 pub fn pick(name: &str, weight: u16, italic: bool) -> Option<&'static Face> {
     let families = families();
     let own = families.get(&name.trim().to_lowercase());
-    let family = own.or_else(|| stand_ins(name).iter().find_map(|stand_in| families.get(&stand_in.to_lowercase())))?;
+    let family = own.or_else(|| stand_in(name, families))?;
     nearest(&family.faces, weight, italic)
 }
 
@@ -317,7 +361,7 @@ pub fn falls_short(name: &str, weight: u16, italic: bool) -> Option<String> {
 pub fn shown_as(name: &str) -> Option<&'static str> {
     let families = families();
     let own = families.get(&name.trim().to_lowercase());
-    own.or_else(|| stand_ins(name).iter().find_map(|stand_in| families.get(&stand_in.to_lowercase()))).map(|family| family.name.as_str())
+    own.or_else(|| stand_in(name, families)).map(|family| family.name.as_str())
 }
 
 /// The installed families a design's text can be set in, by name, with the weights each comes in
@@ -383,6 +427,12 @@ mod tests {
         os2[4..6].copy_from_slice(&weight.to_be_bytes());
         os2[62..64].copy_from_slice(&u16::from(italic).to_be_bytes());
         let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"OS/2", os2), (b"name", name)];
+        // Human: a family named "… Fixed" is written fixed-width, as its `post` table says.
+        if family.ends_with("Fixed") {
+            let mut post = vec![0u8; 32];
+            post[12..16].copy_from_slice(&1_u32.to_be_bytes());
+            tables.push((b"post", post));
+        }
         if let Some((lightest, heaviest)) = range {
             let mut fvar = Vec::new();
             for part in [1u16, 0, 16, 2, 1, 20] {
@@ -423,6 +473,8 @@ mod tests {
         let plain = read(font("Segoe UI Semibold", Some("Segoe UI"), 600, false, None));
         assert_eq!(plain.len(), 1);
         assert_eq!((plain[0].0.as_str(), plain[0].1.weight, plain[0].1.italic, plain[0].1.weights), ("Segoe UI", 600, false, None));
+        assert!(!plain[0].1.fixed);
+        assert!(read(font("Menlo Fixed", None, 400, false, None))[0].1.fixed);
         let variable = read(font("Bahnschrift", None, 400, true, Some((300, 700))));
         assert_eq!((variable[0].0.as_str(), variable[0].1.italic, variable[0].1.weights), ("Bahnschrift", true, Some((300.0, 700.0))));
         // A file that isn't a font, or is cut off, gives nothing and doesn't fail.
@@ -434,7 +486,7 @@ mod tests {
 
     #[test]
     fn the_nearest_weight_is_picked_and_an_italic_when_there_is_one() {
-        let face = |weight, italic, weights| Face { path: PathBuf::new(), index: 0, weight, italic, weights };
+        let face = |weight, italic, weights| Face { path: PathBuf::new(), index: 0, weight, italic, weights, fixed: false };
         let faces = [face(300, false, None), face(400, false, None), face(700, false, None), face(400, true, None)];
         assert_eq!(nearest(&faces, 800, false).map(|face| face.weight), Some(700));
         assert_eq!(nearest(&faces, 320, false).map(|face| face.weight), Some(300));
@@ -442,8 +494,28 @@ mod tests {
         // A variable font covers every weight in its range; without an italic the upright stands in.
         let variable = [face(400, false, Some((100.0, 900.0))), face(700, false, None)];
         assert_eq!(nearest(&variable, 500, true).map(|face| face.weights.is_some()), Some(true));
-        assert_eq!(stand_ins("JetBrains Mono")[0], MONO[0]);
-        assert_eq!(stand_ins("Playfair Display")[0], SERIF[0]);
-        assert_eq!(stand_ins("Open Sans")[0], SANS[0]);
+    }
+
+    #[test]
+    fn a_fixed_width_family_is_stood_in_for_by_a_family_whose_font_says_it_is_fixed_width() {
+        let family = |name: &str, fixed: bool| {
+            let face = Face { path: PathBuf::new(), index: 0, weight: 400, italic: false, weights: None, fixed };
+            (name.to_lowercase(), Family { name: name.to_owned(), faces: vec![face] })
+        };
+        let named = |families: &BTreeMap<String, Family>, name: &str| stand_in(name, families).map(|family| family.name.clone());
+        // Menlo has nothing in its name that says fixed-width; it is known to be one.
+        let linux: BTreeMap<String, Family> = [family("DejaVu Sans", false), family("DejaVu Sans Mono", true), family("DejaVu Serif", false)].into();
+        assert_eq!(named(&linux, "Menlo").as_deref(), Some("DejaVu Sans Mono"));
+        assert_eq!(named(&linux, "JetBrains Mono").as_deref(), Some("DejaVu Sans Mono"));
+        assert_eq!(named(&linux, "Playfair Display").as_deref(), Some("DejaVu Serif"));
+        assert_eq!(named(&linux, "Helvetica Neue").as_deref(), Some("DejaVu Sans"));
+        // A family listed as a stand-in is only taken when its font says it is fixed-width; any family that
+        // does is taken after the list.
+        let odd: BTreeMap<String, Family> = [family("Consolas", false), family("Noto Sans Mono", true), family("Arial", false)].into();
+        assert_eq!(named(&odd, "Menlo").as_deref(), Some("Noto Sans Mono"));
+        // With no fixed-width family at all, a sans-serif stands in.
+        let none: BTreeMap<String, Family> = [family("Arial", false)].into();
+        assert_eq!(named(&none, "Monaco").as_deref(), Some("Arial"));
+        assert!(looks_fixed("Menlo") && looks_fixed("Source Code Pro") && !looks_fixed("Helvetica Neue"));
     }
 }

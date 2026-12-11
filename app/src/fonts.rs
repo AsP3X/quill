@@ -25,6 +25,8 @@ struct Bound {
     definitions: FontDefinitions,
     /// The fonts tried after a face, for the characters it lacks.
     fallback: Vec<String>,
+    /// What each interface and symbol font is (its file's name), by the name egui knows it by.
+    described: HashMap<String, String>,
     /// The faces egui draws with now, by the name they were given.
     active: HashSet<String>,
     /// The faces given to egui that it takes up with its next frame.
@@ -165,21 +167,86 @@ pub struct Substitution {
     pub why: String,
 }
 
-/// What of `texts` (each face asked for with the characters set in it) is not drawn as asked.
-// Human: a file must never pass for the design when its text is set in another face: every stand-in is said.
+/// What of `texts` (each face asked for with the characters set in it) is not drawn as asked: a family stood
+/// in for, a weight or slant it lacks, and letters its face lacks, with the font each is taken from instead.
+// Human: a file must never pass for the design when its text is set in another face: every stand-in is said,
+// down to one letter taken from a symbol font.
+// Agent: TAKES the fonts' lock; READS the font file of a face not read before.
 #[must_use]
 pub fn substitutions(texts: &std::collections::BTreeMap<(String, u16, bool), std::collections::BTreeSet<char>>) -> Vec<Substitution> {
     let mut found = Vec::new();
-    for (family, weight, italic) in texts.keys() {
+    for ((family, weight, italic), letters) in texts {
         let said = |drawn: String, why: String| Substitution { family: family.clone(), weight: *weight, italic: *italic, drawn, why };
+        let drawn_in = faces::shown_as(family).map_or_else(|| "the interface font".to_owned(), str::to_owned);
         if !faces::installed(family) {
-            let drawn = faces::shown_as(family).map_or_else(|| "the interface font".to_owned(), str::to_owned);
-            found.push(said(drawn, "the family is not installed".to_owned()));
+            found.push(said(drawn_in.clone(), "the family is not installed".to_owned()));
         } else if let Some(short) = faces::falls_short(family, *weight, *italic) {
             found.push(said(family.clone(), format!("the family {short}")));
         }
+        for (font, lacking) in letters_from_elsewhere(family, *weight, *italic, letters) {
+            let listed: Vec<String> = lacking.iter().map(|c| format!("{c} (U+{:04X})", u32::from(*c))).collect();
+            match font {
+                Some(font) => found.push(said(font, format!("{drawn_in} lacks {}", listed.join(", ")))),
+                None => found.push(said("an empty box".to_owned(), format!("no font has {}", listed.join(", ")))),
+            }
+        }
     }
     found
+}
+
+/// The letters of `letters` that the face of `family` at `weight` lacks, by the font each is taken from
+/// instead (`None`: from no font; egui draws an empty box).
+// Human: egui tries the fonts after a face in order for a letter it lacks; this asks the fonts' own tables
+// in the same order.
+fn letters_from_elsewhere(family: &str, weight: u16, italic: bool, letters: &std::collections::BTreeSet<char>) -> Vec<(Option<String>, Vec<char>)> {
+    use skrifa::MetadataProvider as _;
+    let mut guard = lock(&BOUND);
+    let Some(bound) = guard.as_mut() else { return Vec::new() };
+    // The face, then the fonts egui tries after it; text in no face is in the interface's family.
+    let mut chain: Vec<(String, Blob, u32)> = Vec::new();
+    let names: Vec<String> = if let Some(face) = faces::pick(family, weight, italic) {
+        let bytes = bound.files.get(&face.path).cloned().or_else(|| std::fs::read(&face.path).ok().map(|bytes| -> Blob { Arc::new(bytes) }));
+        if let Some(bytes) = bytes {
+            bound.files.insert(face.path.clone(), bytes.clone());
+            chain.push((String::new(), bytes, face.index));
+        }
+        bound.fallback.clone()
+    } else {
+        let interface = if italic {
+            FontFamily::Name(ITALIC_FAMILY.into())
+        } else if weight >= 600 {
+            FontFamily::Name(BOLD_FAMILY.into())
+        } else if faces::looks_fixed(family) {
+            FontFamily::Monospace
+        } else {
+            FontFamily::Proportional
+        };
+        bound.definitions.families.get(&interface).cloned().unwrap_or_default()
+    };
+    for name in names {
+        if let Some(data) = bound.definitions.font_data.get(&name) {
+            chain.push((bound.described.get(&name).cloned().unwrap_or(name), data.font.clone(), data.index));
+        }
+    }
+    let maps: Vec<(String, Option<skrifa::charmap::Charmap<'_>>)> = chain
+        .iter()
+        .map(|(name, bytes, index)| (name.clone(), skrifa::FontRef::from_index((**bytes).as_ref(), *index).ok().map(|font| font.charmap())))
+        .collect();
+    let has =
+        |map: &Option<skrifa::charmap::Charmap<'_>>, c: char| map.as_ref().is_some_and(|map| map.map(c).is_some_and(|glyph| glyph.to_u32() != 0));
+    let mut from: Vec<(Option<String>, Vec<char>)> = Vec::new();
+    for c in letters.iter().copied().filter(|c| !c.is_whitespace() && !c.is_control()) {
+        let font = match maps.iter().position(|(_, map)| has(map, c)) {
+            Some(0) => continue,
+            Some(at) => maps.get(at).map(|(name, _)| name.clone()),
+            None => None,
+        };
+        match from.iter_mut().find(|(had, _)| *had == font) {
+            Some((_, lacking)) => lacking.push(c),
+            None => from.push((font, vec![c])),
+        }
+    }
+    from
 }
 
 /// Gives `ctx` the fonts the app's own context has: the interface's and every face of a design handed to it.
@@ -254,43 +321,60 @@ fn read(name: &str) -> Option<Vec<u8>> {
     std::fs::read(std::path::Path::new(&windows).join("Fonts").join(name)).ok()
 }
 
-/// Installs the fonts into `ctx`. Logs once and keeps egui's face when no system font is found.
-pub fn install(ctx: &egui::Context) {
+/// The interface fonts, from the font files `read` finds: the system's sans-serif in regular, bold and italic
+/// with the symbol faces after it, or egui's bundled face with the symbol faces when there is none. With them,
+/// what each font is, for a summary that names the font a letter was taken from.
+// Human: the symbol faces come after the text face in every family. Without a system sans-serif they were
+// added to bold and italic only, and the regular text of a Linux computer without Liberation Sans drew ⌘ as an
+// empty box.
+fn interface_fonts(read: &dyn Fn(&str) -> Option<Vec<u8>>) -> (FontDefinitions, HashMap<String, String>) {
     let mut fonts = FontDefinitions::default();
+    let mut described: HashMap<String, String> = fonts.font_data.keys().map(|name| (name.clone(), format!("egui's {name}"))).collect();
+    let file_name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
     let mut fallback: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     for (n, path) in SYMBOL_FALLBACKS.iter().enumerate() {
         if let Some(bytes) = read(path) {
             let name = format!("symbols-{n}");
             fonts.font_data.insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+            described.insert(name.clone(), file_name(path));
             fallback.push(name);
         }
     }
-    let found = CANDIDATES.iter().find_map(|[regular, bold, italic]| Some((read(regular)?, read(bold), read(italic))));
-    let family = |name: &str, bytes: Option<Vec<u8>>, fonts: &mut FontDefinitions| {
+    let found = CANDIDATES.iter().find_map(|[regular, bold, italic]| Some(([*regular, *bold, *italic], read(regular)?, read(bold), read(italic))));
+    let mut family = |name: &str, path: &str, bytes: Option<Vec<u8>>, fonts: &mut FontDefinitions| {
         let mut list = Vec::new();
         if let Some(bytes) = bytes {
             fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+            described.insert(name.to_owned(), file_name(path));
             list.push(name.to_owned());
         }
         list.extend(fallback.iter().cloned());
         list
     };
-    if let Some((regular, bold, italic)) = found {
-        let proportional = family("system-regular", Some(regular), &mut fonts);
-        let bold = family("system-bold", bold, &mut fonts);
-        let italic = family("system-italic", italic, &mut fonts);
+    if let Some(([regular_path, bold_path, italic_path], regular, bold, italic)) = found {
+        let proportional = family("system-regular", regular_path, Some(regular), &mut fonts);
+        let bold = family("system-bold", bold_path, bold, &mut fonts);
+        let italic = family("system-italic", italic_path, italic, &mut fonts);
         fonts.families.insert(FontFamily::Proportional, proportional);
         fonts.families.insert(FontFamily::Name(BOLD_FAMILY.into()), bold);
         fonts.families.insert(FontFamily::Name(ITALIC_FAMILY.into()), italic);
     } else {
         log::warn!("no system sans-serif font found; using egui's bundled face (no bold or italic)");
+        fonts.families.insert(FontFamily::Proportional, fallback.clone());
         fonts.families.insert(FontFamily::Name(BOLD_FAMILY.into()), fallback.clone());
         fonts.families.insert(FontFamily::Name(ITALIC_FAMILY.into()), fallback);
     }
+    (fonts, described)
+}
+
+/// Installs the fonts into `ctx`. Logs once and keeps egui's face when no system font is found.
+pub fn install(ctx: &egui::Context) {
+    let (fonts, described) = interface_fonts(&read);
     let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     *lock(&BOUND) = Some(Bound {
         definitions: fonts.clone(),
         fallback,
+        described,
         active: HashSet::new(),
         sent: Vec::new(),
         wanted: Vec::new(),
@@ -350,6 +434,23 @@ mod tests {
             file.extend(table);
         }
         file
+    }
+
+    #[test]
+    fn the_symbol_faces_follow_the_text_face_in_every_family_with_or_without_a_system_font() {
+        let symbols = SYMBOL_FALLBACKS[2];
+        // A Linux computer with DejaVu Sans and no Liberation Sans: egui's face, then the symbol face.
+        let (fonts, described) = interface_fonts(&|path| (path == symbols).then(|| b"font".to_vec()));
+        for family in [FontFamily::Proportional, FontFamily::Name(BOLD_FAMILY.into()), FontFamily::Name(ITALIC_FAMILY.into())] {
+            assert!(fonts.families.get(&family).is_some_and(|list| list.contains(&"symbols-2".to_owned())), "{family:?}");
+        }
+        assert_eq!(described.get("symbols-2").map(String::as_str), Some("DejaVuSans.ttf"));
+        // With Liberation Sans too, it comes first and the symbol face still follows it.
+        let liberation = CANDIDATES[2];
+        let (fonts, _) = interface_fonts(&|path| (path == symbols || liberation.contains(&path)).then(|| b"font".to_vec()));
+        let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        assert_eq!(regular.first().map(String::as_str), Some("system-regular"));
+        assert!(regular.contains(&"symbols-2".to_owned()));
     }
 
     #[test]

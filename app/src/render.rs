@@ -2568,7 +2568,7 @@ impl FaceChoice {
             Some(chosen) => (chosen.family, chosen.coords, chosen.slant),
             None if style.italic => (FontFamily::Name(ITALIC_FAMILY.into()), VariationCoords::default(), false),
             None if style.weight >= 600 => (FontFamily::Name(BOLD_FAMILY.into()), VariationCoords::default(), false),
-            None if style.family.to_ascii_lowercase().contains("mono") => (FontFamily::Monospace, VariationCoords::default(), false),
+            None if crate::faces::looks_fixed(&style.family) => (FontFamily::Monospace, VariationCoords::default(), false),
             None => (FontFamily::Proportional, VariationCoords::default(), false),
         };
         FaceChoice { family, coords, italics, as_of }
