@@ -1,20 +1,26 @@
 //! The welcome film's sound: one track of music with the effects mixed in at the film's own moments
-//! (`design/onboarding` says how it was made), played from its start when the film starts.
+//! (`design/onboarding` says how it was made), played from its start when the film starts. Built without the
+//! `sound` feature the film is silent.
 
+#[cfg(feature = "sound")]
 use std::io::Cursor;
 
 /// The track: eleven seconds, so the music fades out a little after the film has come to rest.
+#[cfg(any(feature = "sound", test))]
 static TRACK: &[u8] = include_bytes!("../../assets/splash/soundtrack.mp3");
 /// How loud it is played, as a share of the file's own loudness.
+#[cfg(feature = "sound")]
 const VOLUME: f32 = 0.8;
 
 /// The track while it plays. Dropping it stops the sound.
+#[cfg(feature = "sound")]
 pub struct Sound {
     player: rodio::Player,
     // Human: the sound goes out through this for as long as it is kept; it must outlive the player.
     _speakers: rodio::MixerDeviceSink,
 }
 
+#[cfg(feature = "sound")]
 impl Sound {
     /// Starts the track on the computer's speakers. `None` when there are no speakers to play on, or the track
     /// can't be read: the film then plays silently.
@@ -45,6 +51,27 @@ impl Sound {
     #[must_use]
     pub fn over(&self) -> bool {
         self.player.empty()
+    }
+}
+
+/// No track: Quill was built without the `sound` feature.
+#[cfg(not(feature = "sound"))]
+pub struct Sound;
+
+#[cfg(not(feature = "sound"))]
+impl Sound {
+    /// Nothing to play on: the film is silent.
+    #[must_use]
+    pub fn start() -> Option<Sound> {
+        log::info!("welcome film: it plays without sound (built without the sound feature)");
+        None
+    }
+
+    /// Always over.
+    #[must_use]
+    #[expect(clippy::unused_self, reason = "the same call as the sounding build's, which asks its player")]
+    pub fn over(&self) -> bool {
+        true
     }
 }
 

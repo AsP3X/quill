@@ -144,9 +144,16 @@ image.workspace = true
 png.workspace = true
 flate2.workspace = true
 log.workspace = true
-rodio.workspace = true
+rodio = { workspace = true, optional = true }
 wgpu.workspace = true
 env_logger.workspace = true
+
+# Human: `sound` plays the welcome film's music; it needs the computer's sound system (ALSA's headers to build on
+# Linux). The app is built with it; `quill export`, the tests and Linux CI don't need it
+# (`--no-default-features`). Without it the film plays silently.
+[features]
+default = ["sound"]
+sound = ["dep:rodio"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit.workspace = true

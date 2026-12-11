@@ -1,0 +1,69 @@
+{
+  "version": "2.22",
+  "children": [
+    {
+      "type": "frame", "id": "card", "name": "Card", "x": 0, "y": 0, "width": 360, "height": 240, "layout": "none",
+      "fill": ["#eef1f5", {"type": "pattern", "shape": "dots", "color": "#9aa4b2", "opacity": 0.6, "size": 2, "spacing": 12}],
+      "children": [
+        {
+          "type": "frame", "id": "sheet", "x": 24, "y": 24, "width": 312, "layout": "vertical", "gap": 10, "padding": 20,
+          "cornerRadius": 14, "fill": "#ffffff",
+          "effect": [
+            {"type": "shadow", "shadowType": "outer", "color": "#1b2a4126", "offset": {"x": 0, "y": 6}, "blur": 18},
+            {"type": "shadow", "shadowType": "inner", "color": "#1b2a4114", "offset": {"x": 0, "y": -2}, "blur": 4}
+          ],
+          "children": [
+            {
+              "type": "frame", "id": "head", "width": "fill_container", "layout": "horizontal", "gap": 8, "alignItems": "center",
+              "children": [
+                {"type": "icon", "id": "tick", "library": "lucide", "icon": "circle-check", "width": 20, "height": 20, "fill": "#127a4a"},
+                {"type": "text", "id": "title", "content": "Invoice 1284 sent", "fontFamily": "Inter", "fontSize": 18, "fontWeight": "700", "fill": "#14181f"}
+              ]
+            },
+            {"type": "text", "id": "body", "content": "Paid by Juniper & Holm on 9 March, 14:05. The receipt went to accounts, with a copy kept in the shared folder.", "fontFamily": "Inter", "fontSize": 13, "fontWeight": "400", "lineHeight": 1.45, "textGrowth": "fixed-width", "width": 272, "fill": "#4a5261"},
+            {
+              "type": "frame", "id": "code", "width": "fill_container", "padding": [6, 10], "cornerRadius": 6, "fill": "#f3f4f6",
+              "stroke": "#d6dae1", "strokeWidth": 1, "strokeAlignment": "inner",
+              "children": [
+                {"type": "text", "id": "mono", "content": "ref: INV-1284 / 0x3fa9 -> ok", "fontFamily": "JetBrains Mono", "fontSize": 12, "fontWeight": "400", "fill": "#2b3240"}
+              ]
+            },
+            {
+              "type": "frame", "id": "foot", "width": "fill_container", "layout": "horizontal", "gap": 6, "alignItems": "center",
+              "children": [
+                {"type": "icon", "id": "search", "library": "lucide", "icon": "search", "width": 14, "height": 14, "fill": "#6b7383"},
+                {"type": "text", "id": "hint", "content": "Find in 312 invoices", "fontFamily": "Inter", "fontSize": 12, "fontWeight": "600", "fill": "#6b7383"}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "frame", "id": "glass", "name": "Glass", "x": 400, "y": 0, "width": 360, "height": 240, "layout": "none", "clip": true,
+      "fill": {"type": "gradient", "gradientType": "linear", "rotation": 30, "colors": [{"color": "#ff7a18", "position": 0}, {"color": "#af002d", "position": 0.5}, {"color": "#319197", "position": 1}]},
+      "children": [
+        {"type": "ellipse", "id": "sun", "x": 30, "y": -20, "width": 120, "height": 120, "fill": "#ffd166"},
+        {"type": "ellipse", "id": "leaf", "x": 210, "y": 90, "width": 170, "height": 170, "fill": "#06d6a0"},
+        {"type": "rectangle", "id": "bar", "x": 120, "y": 120, "width": 140, "height": 14, "fill": "#111111"},
+        {"type": "rectangle", "id": "lines", "x": 0, "y": 150, "width": 360, "height": 90, "fill": {"type": "pattern", "shape": "lines", "color": "#ffffff", "opacity": 0.5, "size": 2, "spacing": 8}},
+        {
+          "type": "frame", "id": "frost", "name": "Frosted panel", "x": 20, "y": 24, "width": 150, "height": 96, "cornerRadius": 16, "layout": "vertical", "padding": 14, "gap": 4,
+          "material": {"type": "frosted", "thickness": "regular", "appearance": "light"},
+          "children": [
+            {"type": "text", "id": "frost-label", "content": "Frosted", "fontFamily": "Inter", "fontSize": 14, "fontWeight": "600", "fill": "#14181f"},
+            {"type": "text", "id": "frost-value", "content": "18.4 kWh", "fontFamily": "Inter", "fontSize": 22, "fontWeight": "700", "fill": "#14181f"}
+          ]
+        },
+        {
+          "type": "frame", "id": "pill", "name": "Liquid glass", "x": 150, "y": 156, "width": 180, "height": 56, "cornerRadius": 28, "layout": "horizontal", "gap": 8, "padding": [0, 18], "alignItems": "center",
+          "material": {"type": "liquid_glass", "variant": "regular", "appearance": "light"},
+          "children": [
+            {"type": "icon", "id": "house", "library": "lucide", "icon": "house", "width": 20, "height": 20, "fill": "#14181f"},
+            {"type": "text", "id": "pill-label", "content": "Home", "fontFamily": "Inter", "fontSize": 15, "fontWeight": "600", "fill": "#14181f"}
+          ]
+        }
+      ]
+    }
+  ]
+}

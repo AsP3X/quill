@@ -206,9 +206,15 @@ fn zoom_of(name: &str) -> f32 {
 
 /// Whether the glass shader can run here. A machine without a GPU adapter skips the shader's tests, unless
 /// `QUILL_REQUIRE_GPU` is set, as it should be where the tests must not be skipped.
+// Human: a skipped test still passes, so each skip says so in a line CI counts (`GPU TEST SKIPPED`): a run
+// with no GPU shows how many of the shader's tests it left out instead of passing them quietly.
+#[track_caller]
 fn shader_runs() -> bool {
     let ready = crate::gpu::install_for_tests();
     assert!(ready || std::env::var_os("QUILL_REQUIRE_GPU").is_none(), "no GPU adapter was found for the glass shader's tests");
+    if !ready {
+        eprintln!("GPU TEST SKIPPED: {} (no GPU adapter: {})", std::panic::Location::caller(), crate::gpu::why_none().unwrap_or_default());
+    }
     ready
 }
 
@@ -266,7 +272,7 @@ fn a_screen_of_glass_on_the_processor_takes_this_long() {
     let (cpu, w, h) = timed(true);
     {
         eprintln!("a 1440 × 900 pane of glass at 2x ({w} × {h} pixels), drawn whole: {cpu:.2?} with the glass on the processor");
-        if crate::gpu::install_for_tests() {
+        if shader_runs() {
             eprintln!("the same with the glass on the GPU: {:.2?}", timed(false).0);
         }
     }

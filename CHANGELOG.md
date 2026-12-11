@@ -19,7 +19,18 @@ in the app before they download the update. Write it for them.
   needs no screen, so checks and CI can run it, and it ends with an error
   when a layer couldn't be exported.
 
+- **CI on Linux.** fmt, clippy and the tests run on Ubuntu with no display and
+  no sound system, plus a job that draws the glass shader on Mesa's software
+  GPU. A new export golden test runs `quill export` on a small design set in
+  Inter and JetBrains Mono (kept in the repository with their OFL licences)
+  and compares the pictures on every system. Glass tests that find no GPU say
+  so, and CI counts them.
+
 ### Changed
+
+- **Sound is a feature of the build** (`sound`, on by default). Built without
+  it (`--no-default-features`), Quill needs no sound system and the welcome
+  film plays silently; `quill export` and the tests don't need it.
 
 - **An export looks the same on every screen.** Files are drawn as a Mac's
   sharp screen shows them, whichever screen Quill is on, and an export

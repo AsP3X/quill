@@ -1,7 +1,11 @@
 name: CI
 
 # The quality gate from app/AGENTS.md, on the two systems Quill is released
-# for. It is what app/scripts/check.sh and check.ps1 run by hand.
+# for, and on Linux with no display, where `quill export` has to work too. It is
+# what app/scripts/check.sh and check.ps1 run by hand. Every job runs the export
+# golden test (app/tests/export_golden.rs). A test of the glass shader that finds
+# no GPU passes without running; each one says `GPU TEST SKIPPED`, and the Test
+# step counts them into a warning.
 
 on:
   push:
@@ -60,7 +64,12 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked -- --nocapture 2>&1 | tee test.log
+          skipped=$(grep -c "GPU TEST SKIPPED" test.log || true)
+          echo "::warning::${skipped} GPU tests skipped (no GPU adapter on this runner)"
 
       - name: Dead code is never silenced
         shell: bash
@@ -69,3 +78,82 @@ jobs:
             echo "dead_code must not be silenced" >&2
             exit 1
           fi
+
+  linux:
+    # Human: no display and no sound system: `quill export`, the tests and the
+    # export golden test have to run here as they would on a build server. The
+    # `sound` feature (the welcome film's music, which needs ALSA) is left out;
+    # the Linux GUI isn't built here.
+    name: Format, lint and test (Linux, no display)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache the build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            app/target
+          key: ci-${{ runner.os }}-${{ hashFiles('app/Cargo.lock', 'app/rust-toolchain.toml') }}
+          restore-keys: ci-${{ runner.os }}-
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
+
+      - name: Test
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-default-features -- --nocapture 2>&1 | tee test.log
+          skipped=$(grep -c "GPU TEST SKIPPED" test.log || true)
+          echo "::warning::${skipped} GPU tests skipped (no GPU adapter on this runner)"
+
+      - name: Dead code is never silenced
+        run: |
+          if grep -rnE '(allow|expect)\((.*,\s*)?dead_code' src crates; then
+            echo "dead_code must not be silenced" >&2
+            exit 1
+          fi
+
+  lavapipe:
+    # Human: the glass shader and the export golden test on a software GPU
+    # (Mesa's lavapipe through Vulkan), so they run in CI rather than being
+    # skipped. QUILL_REQUIRE_GPU makes a missing adapter a failure.
+    name: Glass on a software GPU (Linux, lavapipe)
+    runs-on: ubuntu-latest
+    env:
+      WGPU_BACKEND: vulkan
+      QUILL_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Mesa's software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache the build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            app/target
+          key: ci-${{ runner.os }}-${{ hashFiles('app/Cargo.lock', 'app/rust-toolchain.toml') }}
+          restore-keys: ci-${{ runner.os }}-
+
+      - name: Glass and shader tests on lavapipe
+        run: cargo test --locked --no-default-features --bin quill -- --nocapture render::glass gpu shader
+
+      - name: Export golden test on lavapipe
+        run: cargo test --locked --no-default-features --test export_golden -- --nocapture
