@@ -26,8 +26,8 @@ in the app before they download the update. Write it for them.
   from the app, from an AI client and from `quill export` come out
   identical.
 - **An export never leaves out an effect without saying so.** A layer whose
-  shader effect or liquid glass can't be drawn is not exported, and the
-  message names the layer.
+  shader effect can't be drawn is not exported, and the message names the
+  layer.
 - **`--screenshot --export` waits for the export** and ends with an error
   when it failed.
 - **A fixed-width font that isn't installed gets a fixed-width stand-in.**
@@ -36,12 +36,15 @@ in the app before they download the update. Write it for them.
 - **`quill export` says which fonts stood in for others,** down to single
   letters a face lacks (⌘ taken from a symbol font), and `--strict-fonts`
   refuses such a layer. `--fonts DIR` adds folders of fonts to look in.
-
 - **`quill export` draws shader effects and liquid glass on a GPU of its
   own,** with no window: the system's, the one `WGPU_ADAPTER_NAME` names, or
   a software one (Mesa's lavapipe or llvmpipe, Windows' WARP) when there is
   no other. The summary names it. A slow software GPU is waited for longer,
   and `--gpu-timeout` sets how long.
+- **Liquid glass without a GPU.** On a computer with no GPU at all the glass
+  shader's steps run on the processor, and the glass looks as it does on a
+  GPU (a step apart at most) instead of frosted. `quill export --cpu-glass`
+  draws it that way on any computer, to compare.
 
 ### Fixed
 

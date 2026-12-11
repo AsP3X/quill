@@ -2,14 +2,17 @@
 //!
 //! Like the other effects, a material is baked into a picture: what is painted before the layer is drawn into
 //! a bitmap, blurred in linear light, and then either tinted on the CPU (frosted) or handed to the glass
-//! shader on the GPU, which bends it at the layer's rim. Without a GPU, glass is drawn as the frosted
-//! material is, with its own numbers: blur, tint and a lit edge, but no bending.
+//! shader on the GPU, which bends it at the layer's rim. Without a GPU the shader's steps run on the processor
+//! instead ([`cpu`]), slower but the same picture. Glass whose outline is neither a box nor an ellipse is drawn
+//! as the frosted material is, with its own numbers: blur, tint and a lit edge, but no bending.
 //!
 //! The glass layers of a glass group (a frame with `glassGroup`) are one pane: their outlines are joined with
 //! a smooth minimum, so layers closer than the group's spacing flow into each other, and none of them has
 //! another one behind it.
 
+use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use lyon_tessellation::FillRule;
@@ -231,6 +234,35 @@ fn program() -> Option<Arc<Program>> {
         .clone()
 }
 
+/// Whether liquid glass is drawn by the shader's port on the processor even where there is a GPU, for the
+/// whole run (`quill export --cpu-glass`).
+static CPU_GLASS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The same for the pictures planned on this thread only, so tests can compare the two side by side.
+    static CPU_GLASS_HERE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Draws liquid glass on the processor from now on, even where there is a GPU: to test the port and compare it
+/// with the shader.
+pub fn draw_glass_on_cpu() {
+    CPU_GLASS.store(true, Ordering::Relaxed);
+}
+
+/// Whether liquid glass planned on this thread is drawn on the processor whatever the machine has.
+fn on_cpu() -> bool {
+    CPU_GLASS.load(Ordering::Relaxed) || CPU_GLASS_HERE.get()
+}
+
+/// Runs `work` with liquid glass drawn on the processor (`true`) or wherever it can be, on this thread.
+#[cfg(test)]
+fn glass_on_cpu_here<R>(cpu: bool, work: impl FnOnce() -> R) -> R {
+    let before = CPU_GLASS_HERE.replace(cpu);
+    let result = work();
+    CPU_GLASS_HERE.set(before);
+    result
+}
+
 /// What is behind a material, ready to be drawn through it: blurred, in linear light, on its own grid.
 struct Behind {
     grid: Grid,
@@ -240,6 +272,12 @@ struct Behind {
 }
 
 impl Behind {
+    /// The backdrop and the rim as the glass shader is given them: gamma-encoded, premultiplied bytes.
+    fn encoded(&self) -> (Vec<u8>, Vec<u8>) {
+        let encode = |bitmap: &Bitmap| Bitmap { w: bitmap.w, h: bitmap.h, px: bitmap.px.iter().map(|p| recode(*p, to_gamma)).collect() }.bytes();
+        (encode(&self.bitmap), encode(self.rim.as_ref().unwrap_or(&self.bitmap)))
+    }
+
     /// The colour behind a document point.
     fn at(&self, doc: Point) -> Pixel {
         let [x, y] = self.grid.place(doc);
@@ -438,7 +476,7 @@ impl Builder<'_> {
         let area = back.rect();
         self.reads_behind(area);
         let behind: Vec<&Item> = behind.iter().copied().filter(|item| extent(item).is_some_and(|e| e.intersects(&area))).collect();
-        let shader = if glass && gpu::ready() { program() } else { None };
+        let shader = if glass && !on_cpu() && gpu::ready() { program() } else { None };
 
         let mut hasher = DefaultHasher::new();
         (format!("{params:?}"), shader.is_some(), back.w, back.h, back.scale.to_bits()).hash(&mut hasher);
@@ -482,13 +520,17 @@ impl Builder<'_> {
                 // drew it is said, and so is why it couldn't be drawn as asked (an export fails with that).
                 let mut drew = Some(if shaped {
                     ("liquid glass, frosted (its outline is not a box or an ellipse)", Ok(Device::Cpu))
-                } else if glass {
-                    ("liquid glass", Err(format!("{layer}: its liquid glass needs a GPU, and none was found")))
                 } else {
                     ("frosted material", Ok(Device::Cpu))
                 });
-                if let (Some(program), Some(form)) = (&shader, &form) {
-                    match Self::glass(program, &grid, &behind, form, &params) {
+                if glass && let Some(form) = &form {
+                    let uniforms = Self::uniforms(&grid, &behind, form, &params);
+                    let Some(program) = &shader else {
+                        // No GPU, or the port is asked for: the shader's own steps, on the processor.
+                        let bitmap = Self::glass_on_cpu(&grid, &behind, &uniforms);
+                        return Made { bitmap, seen, drew: Some(("liquid glass", Ok(Device::Cpu))) };
+                    };
+                    match Self::glass(program, &grid, &behind, &uniforms) {
                         Ok(bitmap) => return Made { bitmap, seen, drew: Some(("liquid glass", Ok(Device::Gpu))) },
                         Err(error) => {
                             log::warn!("liquid glass: {error}; drawn frosted instead");
@@ -510,9 +552,9 @@ impl Builder<'_> {
         Some(Self::picture(texture, &grid, Point::default(), look.opacity, look.clip))
     }
 
-    /// The glass shader run over `behind`, as a picture on `grid`.
-    fn glass(program: &Program, grid: &Grid, behind: &Behind, form: &Form, params: &Params) -> Result<Bitmap, String> {
-        let whole = |pixels: usize| u32::try_from(pixels).map_err(|e| e.to_string());
+    /// The glass shader's uniforms for `form` on `grid` over `behind`: the same numbers for the GPU and for
+    /// the port on the processor.
+    fn uniforms(grid: &Grid, behind: &Behind, form: &Form, params: &Params) -> cpu::Uniforms {
         let [cx, cy] = grid.place(form.centre);
         let area = behind.grid.rect();
         // Human: the shader reads the backdrop at an offset from the pane's centre in document units; this
@@ -520,43 +562,80 @@ impl Builder<'_> {
         let map = [1.0 / area.w, 1.0 / area.h, (form.centre.x - area.x) / area.w, (form.centre.y - area.y) / area.h];
         let tint = linear(params.tint);
         let light = toward_light(params.light_angle);
-        let maps = [(shader::map_member(BACKDROP), map), (shader::map_member(RIM), map)];
         // A rim can't be wider than half the narrowest outline.
         let narrowest = form.shapes.iter().map(|shape| shape.half[0].min(shape.half[1])).fold(f32::MAX, f32::min);
-        let block = program.block([cx, cy, grid.scale, 0.0], &maps, |uniform| {
+        let mut boxes = [[0.0; 4]; MOST_SHAPES];
+        let mut rounds = [[0.0; 4]; MOST_SHAPES];
+        for ((outline, radii), shape) in boxes.iter_mut().zip(&mut rounds).zip(&form.shapes) {
+            *outline = [shape.offset[0], shape.offset[1], shape.half[0], shape.half[1]];
+            // An ellipse is told apart by a first radius below zero.
+            *radii = if shape.oval { [-1.0, 0.0, 0.0, 0.0] } else { shape.radii };
+        }
+        cpu::Uniforms {
+            frame: [cx, cy, grid.scale],
+            map,
+            count: length(form.shapes.len()),
+            merge: form.merge,
+            boxes,
+            rounds,
+            turn: form.turn,
+            scale: grid.scale,
+            bevel: params.bevel.min(narrowest),
+            thickness: params.thickness,
+            refraction: params.refraction,
+            dispersion: params.dispersion,
+            saturation: params.saturation,
+            brightness: params.brightness,
+            tint: [tint[0], tint[1], tint[2], params.tint_opacity],
+            highlight: params.highlight,
+            light,
+        }
+    }
+
+    /// The glass shader run over `behind` on the GPU, as a picture on `grid`.
+    fn glass(program: &Program, grid: &Grid, behind: &Behind, uniforms: &cpu::Uniforms) -> Result<Bitmap, String> {
+        let whole = |pixels: usize| u32::try_from(pixels).map_err(|e| e.to_string());
+        let u = uniforms;
+        let maps = [(shader::map_member(BACKDROP), u.map), (shader::map_member(RIM), u.map)];
+        let block = program.block([u.frame[0], u.frame[1], u.frame[2], 0.0], &maps, |uniform| {
             let name = uniform.name.as_str();
-            let numbered =
-                |prefix: &str| name.strip_prefix(prefix).and_then(|index| index.parse::<usize>().ok()).and_then(|index| form.shapes.get(index));
-            if let Some(shape) = numbered("u_box") {
-                return [shape.offset[0], shape.offset[1], shape.half[0], shape.half[1]];
+            let numbered = |prefix: &str| name.strip_prefix(prefix).and_then(|index| index.parse::<usize>().ok());
+            if let Some(index) = numbered("u_box") {
+                return u.boxes.get(index).copied().unwrap_or_default();
             }
-            if let Some(shape) = numbered("u_round") {
-                // An ellipse is told apart by a first radius below zero.
-                return if shape.oval { [-1.0, 0.0, 0.0, 0.0] } else { shape.radii };
+            if let Some(index) = numbered("u_round") {
+                return u.rounds.get(index).copied().unwrap_or_default();
             }
+            let one = |v: f32| [v, 0.0, 0.0, 0.0];
             match name {
-                "u_count" => [length(form.shapes.len()), 0.0, 0.0, 0.0],
-                "u_merge" => [form.merge, 0.0, 0.0, 0.0],
-                "u_turn" => form.turn,
-                "u_scale" => [grid.scale, 0.0, 0.0, 0.0],
-                "u_bevel" => [params.bevel.min(narrowest), 0.0, 0.0, 0.0],
-                "u_thickness" => [params.thickness, 0.0, 0.0, 0.0],
-                "u_refraction" => [params.refraction, 0.0, 0.0, 0.0],
-                "u_dispersion" => [params.dispersion, 0.0, 0.0, 0.0],
-                "u_saturation" => [params.saturation, 0.0, 0.0, 0.0],
-                "u_brightness" => [params.brightness, 0.0, 0.0, 0.0],
-                "u_tint" => [tint[0], tint[1], tint[2], params.tint_opacity],
-                "u_highlight" => [params.highlight, 0.0, 0.0, 0.0],
-                "u_light" => [light[0], light[1], 0.0, 0.0],
+                "u_count" => one(u.count),
+                "u_merge" => one(u.merge),
+                "u_turn" => u.turn,
+                "u_scale" => one(u.scale),
+                "u_bevel" => one(u.bevel),
+                "u_thickness" => one(u.thickness),
+                "u_refraction" => one(u.refraction),
+                "u_dispersion" => one(u.dispersion),
+                "u_saturation" => one(u.saturation),
+                "u_brightness" => one(u.brightness),
+                "u_tint" => u.tint,
+                "u_highlight" => one(u.highlight),
+                "u_light" => [u.light[0], u.light[1], 0.0, 0.0],
                 _ => [0.0; 4],
             }
         });
-        let encode = |bitmap: &Bitmap| Bitmap { w: bitmap.w, h: bitmap.h, px: bitmap.px.iter().map(|p| recode(*p, to_gamma)).collect() }.bytes();
-        let (soft, sharp) = (encode(&behind.bitmap), encode(behind.rim.as_ref().unwrap_or(&behind.bitmap)));
+        let (soft, sharp) = behind.encoded();
         let (w, h) = (whole(behind.bitmap.w)?, whole(behind.bitmap.h)?);
         let inputs = [gpu::Input { rgba: &soft, w, h, mirror: true }, gpu::Input { rgba: &sharp, w, h, mirror: true }];
         let bytes = gpu::run(program, (whole(grid.w)?, whole(grid.h)?), &block, &inputs)?;
         Bitmap::from_bytes(grid.w, grid.h, &bytes).ok_or_else(|| "the GPU returned a picture of the wrong size".to_owned())
+    }
+
+    /// The glass shader's port run over `behind` on the processor, as a picture on `grid`.
+    fn glass_on_cpu(grid: &Grid, behind: &Behind, uniforms: &cpu::Uniforms) -> Bitmap {
+        let (soft, sharp) = behind.encoded();
+        let (w, h) = (behind.bitmap.w, behind.bitmap.h);
+        cpu::draw(uniforms, grid, &cpu::Texture { rgba: &soft, w, h }, &cpu::Texture { rgba: &sharp, w, h })
     }
 }
 
@@ -592,6 +671,7 @@ fn frosted(grid: &Grid, behind: &Behind, form: Option<&Form>, painted: Option<&B
     out
 }
 
+mod cpu;
 #[cfg(test)]
 mod drawn;
 

@@ -6,6 +6,7 @@
 // Agent: runs through `shader::compile` like a shader effect; `gl_FragCoord` is the offset from the layer's
 // centre in document units (y up), and `u_backdrop` is read at an offset from the centre in document units
 // (y down). Colours are premultiplied; the maths is in linear light and the result goes out gamma-encoded.
+// Agent: render/glass/cpu.rs ports this shader step by step for machines without a GPU; change both alike.
 precision highp float;
 
 /** What is behind the layer, already blurred in linear light; gamma-encoded, premultiplied. */

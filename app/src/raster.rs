@@ -58,7 +58,7 @@ fn index(v: f32, limit: usize) -> usize {
 
 /// A colour channel as a byte.
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to the u8 range before the cast")]
-fn byte(v: f32) -> u8 {
+pub(crate) fn byte(v: f32) -> u8 {
     (v * 255.0).round().clamp(0.0, 255.0) as u8
 }
 

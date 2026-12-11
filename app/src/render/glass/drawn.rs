@@ -154,12 +154,24 @@ const PHOTO: &str = r##"{"type":"rectangle","id":"sky","x":0,"y":0,"width":400,"
     {"type":"rectangle","id":"bar","x":150,"y":100,"width":120,"height":14,"fill":"#111111"},
     {"type":"ellipse","id":"dot","x":300,"y":10,"width":50,"height":50,"fill":"#ffffff"}"##;
 
+/// How far apart two pictures may be, as `matches_golden` takes it: a pixel is far when a channel differs by
+/// more than this…
+const NEAR: u8 = 10;
+/// …and at most this share of the pixels may be far.
+const MOST_FAR: f64 = 0.004;
+
+/// The share of pixels of two pictures of the same size that are far apart, and the most any channel differs.
+fn far_apart(old: &[u8], new: &[u8]) -> (f64, u8) {
+    let (old, new) = (old.as_chunks::<4>().0, new.as_chunks::<4>().0);
+    let far = old.iter().zip(new).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > NEAR)).count();
+    let most = old.iter().zip(new).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b))).max().unwrap_or(0);
+    (f64::from(u32::try_from(far).unwrap()) / f64::from(u32::try_from(old.len()).unwrap()), most)
+}
+
 /// Compares `survey` with the kept picture `name`; with `QUILL_BLESS=1` it keeps the new one instead.
 // Human: GPUs differ in the last bits, so a pixel may be a little off, and a few pixels (an edge that falls on
 // the other side of a pixel's centre) a lot.
 fn matches_golden(survey: &Survey, name: &str) {
-    const NEAR: u8 = 10;
-    const MOST_FAR: f64 = 0.004;
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("golden").join("glass").join(format!("{name}.png"));
     let (w, h) = (u32::try_from(survey.picture.w).unwrap(), u32::try_from(survey.picture.h).unwrap());
     if std::env::var_os("QUILL_BLESS").is_some() {
@@ -169,10 +181,27 @@ fn matches_golden(survey: &Survey, name: &str) {
     }
     let kept = image::open(&path).unwrap_or_else(|error| panic!("{}: {error}; run the tests once with QUILL_BLESS=1", path.display())).to_rgba8();
     assert_eq!((kept.width(), kept.height()), (w, h), "{name} has another size");
-    let (old, new) = (kept.as_raw().as_chunks::<4>().0, survey.picture.rgba.as_chunks::<4>().0);
-    let far = old.iter().zip(new).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > NEAR)).count();
-    let share = f64::from(u32::try_from(far).unwrap()) / f64::from(w * h);
-    assert!(share <= MOST_FAR, "{name}: {far} pixels ({:.2} %) differ from the kept picture by more than {NEAR}", share * 100.0);
+    let (share, _) = far_apart(kept.as_raw(), &survey.picture.rgba);
+    assert!(share <= MOST_FAR, "{name}: {:.2} % of the pixels differ from the kept picture by more than {NEAR}", share * 100.0);
+}
+
+/// The glass fixtures the kept pictures are of: a name and the document.
+fn fixtures() -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for (name, backdrop) in [("checkerboard", checkerboard()), ("photo", PHOTO.to_owned())] {
+        for (zoom, _) in ZOOMS {
+            all.push((format!("{name}-{zoom}"), panes_over(&backdrop)));
+        }
+    }
+    all
+}
+
+/// The zooms the kept pictures are drawn at.
+const ZOOMS: [(&str, f32); 2] = [("1x", 1.0), ("2x", 2.0)];
+
+/// The zoom of a fixture's name.
+fn zoom_of(name: &str) -> f32 {
+    ZOOMS.iter().find(|(zoom, _)| name.ends_with(zoom)).map_or(1.0, |(_, scale)| *scale)
 }
 
 /// Whether the glass shader can run here. A machine without a GPU adapter skips the shader's tests, unless
@@ -188,9 +217,57 @@ fn glass_over_a_checkerboard_and_over_a_photo_matches_the_kept_pictures_at_two_z
     if !shader_runs() {
         return;
     }
-    for (name, backdrop) in [("checkerboard", checkerboard()), ("photo", PHOTO.to_owned())] {
-        for (zoom, scale) in [("1x", 1.0), ("2x", 2.0)] {
-            matches_golden(&survey(&panes_over(&backdrop), scale), &format!("{name}-{zoom}"));
+    for (name, json) in fixtures() {
+        matches_golden(&super::glass_on_cpu_here(false, || survey(&json, zoom_of(&name))), &name);
+    }
+}
+
+// Human: the kept pictures were drawn by the shader; the port on the processor has to draw them too, on every
+// machine, GPU or not. This test runs everywhere, CI included.
+#[test]
+fn glass_drawn_on_the_processor_matches_the_pictures_the_shader_drew() {
+    for (name, json) in fixtures() {
+        let drawn = super::glass_on_cpu_here(true, || survey(&json, zoom_of(&name)));
+        if std::env::var_os("QUILL_BLESS").is_none() {
+            matches_golden(&drawn, &name);
+        }
+    }
+}
+
+#[test]
+fn the_processor_and_the_gpu_draw_the_same_glass() {
+    if !shader_runs() {
+        return;
+    }
+    for (name, json) in fixtures() {
+        let scale = zoom_of(&name);
+        let (gpu, cpu) = (super::glass_on_cpu_here(false, || survey(&json, scale)), super::glass_on_cpu_here(true, || survey(&json, scale)));
+        assert_eq!((gpu.picture.w, gpu.picture.h), (cpu.picture.w, cpu.picture.h));
+        let (share, most) = far_apart(&gpu.picture.rgba, &cpu.picture.rgba);
+        {
+            eprintln!("{name}: {:.3} % of the pixels far apart, at most {most} apart", share * 100.0);
+        }
+        assert!(share <= MOST_FAR, "{name}: {:.2} % of the pixels are more than {NEAR} apart, at most {most}", share * 100.0);
+    }
+}
+
+#[test]
+#[ignore = "a timing, not a check: cargo test --release -- --ignored --nocapture a_screen_of_glass"]
+fn a_screen_of_glass_on_the_processor_takes_this_long() {
+    let json = format!(
+        r##"{{"version":"2.22","children":[{{"type":"frame","id":"page","x":0,"y":0,"width":1440,"height":900,"layout":"none","clip":true,"fill":"#f3f4f6","children":[{PHOTO},
+          {{"type":"frame","id":"pane","x":0,"y":0,"width":1440,"height":900,"cornerRadius":40,"material":{{"type":"liquid_glass","variant":"regular","appearance":"light"}}}}]}}]}}"##
+    );
+    let timed = |cpu: bool| {
+        let started = std::time::Instant::now();
+        let drawn = super::glass_on_cpu_here(cpu, || survey(&json, 2.0));
+        (started.elapsed(), drawn.picture.w, drawn.picture.h)
+    };
+    let (cpu, w, h) = timed(true);
+    {
+        eprintln!("a 1440 × 900 pane of glass at 2x ({w} × {h} pixels), drawn whole: {cpu:.2?} with the glass on the processor");
+        if crate::gpu::install_for_tests() {
+            eprintln!("the same with the glass on the GPU: {:.2?}", timed(false).0);
         }
     }
 }

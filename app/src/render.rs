@@ -35,6 +35,7 @@ mod pdf_out;
 mod svg_out;
 
 pub use bake::Seen;
+pub use glass::draw_glass_on_cpu;
 
 /// Default sticky-note colour.
 pub const NOTE_COLOR: Rgba = Rgba { r: 0xfe, g: 0xe4, b: 0x84, a: 0xff };

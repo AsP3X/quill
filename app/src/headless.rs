@@ -18,7 +18,7 @@ use crate::render::DisplayList;
 use crate::{faces, fonts};
 
 const USAGE: &str =
-    "usage: quill export FILE.quill|FILE.pen --out DIR [--select ID[,ID...]] [--scale 1-3] [--fonts DIR]... [--strict-fonts] [--overwrite]
+    "usage: quill export FILE.quill|FILE.pen --out DIR [--select ID[,ID...]] [--scale 1-3] [--fonts DIR]... [--strict-fonts] [--overwrite] [--cpu-glass]
 
 Draws layers of the design into PNG files in DIR, with no window: every top-level layer, or the layers
 --select names, one file each, named after the layer. Prints a summary in JSON. Exits 1 when a layer
@@ -28,12 +28,14 @@ could not be exported, 2 when the command is wrong.
   --fonts DIR      also read the fonts in DIR, before the system's (may be given more than once)
   --strict-fonts   fail a layer whose text is not drawn in the face it asks for
   --overwrite      replace files that are there already
+  --cpu-glass      draw liquid glass on the processor even where there is a GPU, to compare the two
   --gpu-timeout S  wait at least S seconds for the GPU to draw a picture (default 5; it grows with the
                    picture, and tenfold on a software adapter)
 
 Shader effects and liquid glass are drawn on a GPU of the export's own, with no window: the adapter
 WGPU_ADAPTER_NAME names (WGPU_BACKEND picks vulkan, gl, dx12 or metal), else the system's, else a software one
-(Mesa's lavapipe or llvmpipe, Windows' WARP). A layer that needs a GPU when there is none fails.";
+(Mesa's lavapipe or llvmpipe, Windows' WARP). With no GPU at all, liquid glass is drawn on the processor (the
+same picture, slower), and a layer with a shader effect fails.";
 
 /// The size of the empty screen the context is given frames for; nothing is drawn on it.
 const SCREEN: [f32; 2] = [1440.0, 900.0];
@@ -53,6 +55,7 @@ struct Asked {
     strict_fonts: bool,
     overwrite: bool,
     gpu_timeout: Option<std::time::Duration>,
+    cpu_glass: bool,
 }
 
 /// Reads the words after `quill export`.
@@ -66,6 +69,7 @@ fn parse(args: &[String]) -> Result<Asked, String> {
         strict_fonts: false,
         overwrite: false,
         gpu_timeout: None,
+        cpu_glass: false,
     };
     let (mut file, mut out) = (None, None);
     let mut words = args.iter();
@@ -90,6 +94,7 @@ fn parse(args: &[String]) -> Result<Asked, String> {
             "--fonts" => asked.fonts.push(PathBuf::from(value("a folder")?)),
             "--strict-fonts" => asked.strict_fonts = true,
             "--overwrite" => asked.overwrite = true,
+            "--cpu-glass" => asked.cpu_glass = true,
             "--gpu-timeout" => {
                 let seconds = value("seconds")?;
                 let seconds = seconds.parse::<f64>().ok().filter(|seconds| *seconds > 0.0).ok_or("--gpu-timeout is a number of seconds")?;
@@ -281,6 +286,9 @@ pub fn command(args: &[String]) -> ExitCode {
     let started = Instant::now();
     faces::add_folders(&asked.fonts);
     crate::gpu::allow_own_device();
+    if asked.cpu_glass {
+        crate::render::draw_glass_on_cpu();
+    }
     if let Some(least) = asked.gpu_timeout {
         crate::gpu::set_patience(least);
     }
@@ -390,11 +398,26 @@ mod tests {
     fn the_export_command_reads_its_options_and_refuses_wrong_ones() {
         let asked = parse(&["a.quill", "--out", "shots"]).unwrap();
         assert_eq!((asked.file, asked.out, asked.select, asked.scale), (PathBuf::from("a.quill"), PathBuf::from("shots"), None, 2));
-        let asked =
-            parse(&["--select", "a, b", "a.pen", "--scale", "3", "--fonts", "x", "--fonts", "y", "--out", "o", "--strict-fonts", "--overwrite"])
-                .unwrap();
+        let asked = parse(&[
+            "--select",
+            "a, b",
+            "a.pen",
+            "--scale",
+            "3",
+            "--fonts",
+            "x",
+            "--fonts",
+            "y",
+            "--out",
+            "o",
+            "--strict-fonts",
+            "--overwrite",
+            "--cpu-glass",
+        ])
+        .unwrap();
         assert_eq!(asked.select, Some(vec!["a".to_owned(), "b".to_owned()]));
         assert_eq!((asked.scale, asked.fonts.len(), asked.strict_fonts, asked.overwrite), (3, 2, true, true));
+        assert!(asked.cpu_glass);
         assert!(parse(&["a.pen"]).is_err());
         assert!(parse(&["--out", "o"]).is_err());
         assert!(parse(&["a.pen", "--out", "o", "--scale", "4"]).is_err());
