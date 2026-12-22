@@ -9,6 +9,24 @@ in the app before they download the update. Write it for them.
 
 ## [Unreleased]
 
+### Changed
+
+- **Moving around a design with many round shapes is smoother.** Quill does
+  much less work for each frame while you pan and zoom.
+- **Exports are many times faster.** The parts of a picture are painted at the
+  same time, and blurs take a fraction of the time.
+
+### Fixed
+
+- **Gradients are clean.** A colour that jumps from one stop to the next is a
+  sharp straight line, no longer a blurry staircase, and radial gradients
+  are smoother.
+- **Photos export at full quality.** A large picture was exported from a copy
+  of at most 1024 pixels; it now comes from the file itself.
+- **Photos shown small don't flicker or show false patterns** on the canvas.
+- **Shadows stay with their layer.** A shadow no longer disappears while its
+  layer is just off the screen, and keeps its place and softness zoomed in.
+
 ## [0.5.1] - 2026-12-11
 
 Quill can now export a design's layers to PNG files from the command line,

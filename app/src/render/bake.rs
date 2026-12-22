@@ -178,6 +178,8 @@ pub(super) struct Baked {
     /// A copy of egui's font picture, with the pass it was taken in and how full the font picture was then
     /// (see [`Builder::letters`]).
     font: RefCell<Option<(u64, f32, Arc<ColorImage>)>>,
+    /// The design's pictures read whole from their files, for an export ([`images::ImageStore::pixels_at`]).
+    whole: RefCell<HashMap<TextureId, Arc<ColorImage>>>,
     /// What the pictures made since the last [`Baked::begin_within`] used and where they were drawn.
     report: RefCell<crate::export::Report>,
 }
@@ -654,23 +656,45 @@ pub(super) struct Painting {
 impl Painting {
     /// Paints onto `bitmap`, which covers the grid the painting was made ready for.
     pub(super) fn onto(&self, bitmap: &mut Bitmap) {
-        for stroke in &self.strokes {
+        self.band_onto(bitmap, 0.0, |_| true);
+    }
+
+    /// The first and the last row each stroke paints on; `None` for one that isn't known.
+    fn rows(&self) -> Vec<Option<[f32; 2]>> {
+        let rows = |stroke: &Stroke| match stroke {
+            Stroke::Mesh { mesh, on, .. } => {
+                let places = mesh.vertices.iter().map(|v| on.map_or(v.pos.y, |grid| grid.place(Point::new(v.pos.x, v.pos.y))[1]));
+                Some(places.fold([f32::INFINITY, f32::NEG_INFINITY], |[top, bottom], y| [top.min(y), bottom.max(y)]))
+            }
+            Stroke::Outline { .. } | Stroke::SoftBox { .. } => None,
+        };
+        self.strokes.iter().map(rows).collect()
+    }
+
+    /// Paints the strokes `wanted` says (by their place) onto `bitmap`, which covers the grid the painting was
+    /// made ready for from its row `top` on.
+    fn band_onto(&self, bitmap: &mut Bitmap, top: f32, wanted: impl Fn(usize) -> bool) {
+        let lift = |span: Span| [span[0], span[1] - top, span[2], span[3] - top];
+        for stroke in self.strokes.iter().enumerate().filter(|(at, _)| wanted(*at)).map(|(_, stroke)| stroke) {
             match stroke {
-                Stroke::Mesh { mesh, on: Some(grid), clip, picture } => {
-                    bitmap.triangles(mesh, |p| grid.place(Point::new(p.x, p.y)), *clip, picture.as_deref(), self.solid);
+                Stroke::Mesh { mesh, on, clip, picture } => {
+                    let place = |p: Pos2| {
+                        let [x, y] = on.map_or([p.x, p.y], |grid| grid.place(Point::new(p.x, p.y)));
+                        [x, y - top]
+                    };
+                    bitmap.triangles(mesh, place, clip.map(lift), picture.as_deref(), self.solid);
                 }
-                Stroke::Mesh { mesh, on: None, clip, picture } => bitmap.triangles(mesh, |p| [p.x, p.y], *clip, picture.as_deref(), self.solid),
                 Stroke::Outline { letters, font, pad, rings, clip } => {
                     let mut shape = Bitmap::new(bitmap.w + 2 * pad, bitmap.h + 2 * pad);
                     let by = length(*pad);
                     for mesh in letters {
-                        shape.triangles(mesh, |p| [p.x + by, p.y + by], None, font.as_deref(), true);
+                        shape.triangles(mesh, |p| [p.x + by, p.y - top + by], None, font.as_deref(), true);
                     }
                     for (color, reach) in rings {
-                        bitmap.outline(&shape, *pad, *reach, *color, *clip);
+                        bitmap.outline(&shape, *pad, *reach, *color, clip.map(lift));
                     }
                 }
-                Stroke::SoftBox { span, radius, blur, color, clip } => bitmap.soft_box(*span, *radius, *blur, *color, *clip),
+                Stroke::SoftBox { span, radius, blur, color, clip } => bitmap.soft_box(lift(*span), *radius, *blur, *color, clip.map(lift)),
             }
         }
     }
@@ -771,7 +795,8 @@ impl Builder<'_> {
     /// boxes and whatever their items paint outside them (shadows, strokes, children). `None` when there is
     /// nothing or it is too large.
     // Human: painted in bands of a few rows at twice the size and halved, so edges are smooth without holding
-    // the whole picture at four times its pixels.
+    // the whole picture at four times its pixels. The layers are made ready once, for all of the picture, and
+    // several bands are painted at the same time.
     pub(super) fn snapshot(&self, scenes: &[&SceneNode]) -> Option<crate::export::Picture> {
         self.snapshot_at(scenes).map(|(picture, _)| picture)
     }
@@ -814,16 +839,34 @@ impl Builder<'_> {
         if w.checked_mul(h)? > MOST {
             return None;
         }
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        let mut row = 0;
-        while row < h {
-            let rows = BAND.min(h - row);
-            let grid = Grid { origin: Point::new(left, top + length(row) / scale), scale, w, h: rows, fine: 2 };
-            let mut bitmap = grid.bitmap();
-            self.paint(&grid, &items, false, &mut bitmap);
-            rgba.extend(grid.settle(bitmap).bytes());
-            row += rows;
-        }
+        let whole = Grid { origin: Point::new(left, top), scale, w, h, fine: 2 };
+        // Agent: SPAWNS threads that end before this returns; what needs the window is all in `plan`.
+        let painting = self.plan(&whole, &items, false);
+        let rows = painting.rows();
+        let mut rgba = vec![0; w * h * 4];
+        let bands = std::sync::Mutex::new(rgba.chunks_mut(w * 4 * BAND).enumerate());
+        let work = || {
+            loop {
+                let next = crate::app::lock(&bands).next();
+                let Some((at, out)) = next else { return };
+                let grid = Grid { h: out.len() / (w * 4), ..whole };
+                let mut bitmap = grid.bitmap();
+                let (first, last) = (length(at * BAND * grid.fine), length((at * BAND + grid.h) * grid.fine));
+                painting.band_onto(&mut bitmap, first, |stroke| {
+                    rows.get(stroke).copied().flatten().is_none_or(|[top, bottom]| bottom >= first && top <= last)
+                });
+                out.copy_from_slice(&grid.settle(bitmap).bytes());
+            }
+        };
+        std::thread::scope(|threads| {
+            // This thread paints too, so the picture is made even when no other can be started.
+            for _ in 1..most_at_once().min(h.div_ceil(BAND)) {
+                if let Err(error) = std::thread::Builder::new().name("quill-paint".to_owned()).spawn_scoped(threads, work) {
+                    log::warn!("no thread to paint a picture on: {error}");
+                }
+            }
+            work();
+        });
         Some((crate::export::Picture { w, h, rgba }, Point::new(left, top)))
     }
 
@@ -1319,7 +1362,7 @@ impl Builder<'_> {
                         painting.starved = true;
                         continue;
                     } else {
-                        self.baked.pixels(mesh.texture_id).or_else(|| self.images.pixels(mesh.texture_id))
+                        self.baked.pixels(mesh.texture_id).or_else(|| self.picture_of(mesh, grid))
                     };
                     // The mesh is shared, not copied; the job places it on the grid as it paints.
                     painting.strokes.push(Stroke::Mesh { mesh: mesh.clone(), on: Some(*grid), clip: clip.map(|c| grid.span(&c)), picture });
@@ -1353,6 +1396,17 @@ impl Builder<'_> {
             }
         }
         painting
+    }
+
+    /// The design's picture that `mesh` shows, to be painted on `grid`.
+    // Human: what the canvas shows of a picture through an effect comes from the small copy that is kept. An
+    // export is what the design is made for: its pictures are painted from their files, as sharp as those
+    // are, and when they are shown small, from a copy reduced to about that size, so no pixel is skipped.
+    fn picture_of(&self, mesh: &Mesh, grid: &Grid) -> Option<Arc<ColorImage>> {
+        match super::picture_side(mesh).filter(|_| self.wait) {
+            Some(side) => self.images.pixels_at(mesh.texture_id, side * grid.scale, &self.baked.whole),
+            None => self.images.pixels(mesh.texture_id),
+        }
     }
 
     /// egui's font picture, which the text meshes `texts` are textured with.

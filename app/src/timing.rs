@@ -532,3 +532,89 @@ fn timing_37_opening_a_design_of_many_large_photos() {
     println!("37 the pictures kept: {pictures}, {megabytes:.1} MB of textures and copies for effects");
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// The middle one of 61 times of a whole canvas frame: egui's pass, and the triangles made ready for the
+/// graphics card after it, which [`frame`] leaves out.
+fn whole_frame(ctx: &egui::Context, mut draw: impl FnMut(&mut egui::Ui)) -> (Duration, Duration) {
+    let (mut passes, mut triangles) = (Vec::new(), Vec::new());
+    for turn in 0..71 {
+        let input = egui::RawInput { screen_rect: Some(ScreenRect::from_min_size(Pos2::ZERO, WINDOW)), focused: true, ..Default::default() };
+        let start = Instant::now();
+        let mut drawn = ctx.run_ui(input, |ui| draw(ui));
+        let pass = start.elapsed();
+        let start = Instant::now();
+        std::hint::black_box(ctx.tessellate(std::mem::take(&mut drawn.shapes), drawn.pixels_per_point));
+        if turn >= 10 {
+            passes.push(pass);
+            triangles.push(start.elapsed());
+        }
+        drawn.textures_delta.clear();
+    }
+    passes.sort();
+    triangles.sort();
+    (passes[30], triangles[30])
+}
+
+#[test]
+#[ignore = "timing: prints frame times"]
+fn timing_60_whole_frames_with_their_triangles() {
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    for (design, text) in [("rectangles and text", large_design()), ("round shapes", round_design())] {
+        let mut editor = Editor::new(pen_doc::read(&text).unwrap(), None, 1);
+        editor.refresh(&measure);
+        let mut canvas = Canvas::default();
+        for (name, center, zoom) in [("the whole design", (5950.0, 3250.0), 0.13), ("sixteen boards", (2950.0, 2150.0), 0.25)] {
+            looking_at(&ctx, &mut canvas, &mut editor, center, zoom);
+            let (pass, triangles) = whole_frame(&ctx, |ui| canvas.show(ui, &mut editor, false));
+            println!("60 {design}, {name}, still: pass {} + triangles {}", ms(pass), ms(triangles));
+            let mut step = 0.0_f32;
+            let (pass, triangles) = whole_frame(&ctx, |ui| {
+                step += 1.0;
+                editor.camera.center.x = center.0 + (step % 20.0);
+                canvas.show(ui, &mut editor, false);
+            });
+            println!("60 {design}, {name}, panning: pass {} + triangles {}", ms(pass), ms(triangles));
+            editor.camera.center.x = center.0;
+        }
+    }
+}
+
+#[test]
+#[ignore = "timing: prints times"]
+fn timing_61_exports_and_blurs() {
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    // The fonts are there from the first frame on.
+    frame(&ctx, |_| {});
+    let list = crate::render::DisplayList::default();
+    let time = |make: &dyn Fn()| {
+        let mut times: Vec<Duration> = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                make();
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        ms(times[2])
+    };
+    for (design, text) in [("rectangles and text", large_design()), ("round shapes", round_design())] {
+        let mut editor = Editor::new(pen_doc::read(&text).unwrap(), None, 1);
+        editor.refresh(&measure);
+        let vars = pen_doc::vars::Vars::new(&editor.doc);
+        println!("61 {design}: a board of 1400 x 1000 at 2x: {}", time(&|| drop(list.snapshot(&[&editor.scene[0]], 2.0, vars, &ctx, None).unwrap())));
+    }
+    let (editor, folder) = photo_design();
+    let vars = pen_doc::vars::Vars::new(&editor.doc);
+    println!(
+        "61 a photo of 4000 x 3000 at 400 x 300, 2x: {}",
+        time(&|| drop(list.snapshot(&[&editor.scene[0]], 2.0, vars, &ctx, editor.folder()).unwrap()))
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+    for sigma in [1.5, 4.0, 12.0, 40.0] {
+        let mut dots = crate::raster::Bitmap::new(1000, 1000);
+        dots.px.iter_mut().step_by(97).for_each(|pixel| *pixel = [1.0; 4]);
+        println!("61 a million pixels blurred by {sigma}: {}", time(&|| dots.clone().blur(sigma)));
+    }
+}

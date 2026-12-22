@@ -89,6 +89,24 @@ fn forward(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0], a[1]) < (b[0], b[1])
 }
 
+/// The columns within `x0..x1` that the triangle with these `edges` can reach in the row at height `y`, a pixel
+/// more at either end.
+// Human: a long thin triangle covers next to nothing of the box around it, and an outline is hundreds of
+// them. Only the few pixels each row can hold are then asked which side of the edges they lie on.
+fn across(edges: &[([f32; 2], [f32; 2]); 3], y: f32, x0: usize, x1: usize) -> (usize, usize) {
+    let (mut left, mut right) = (coordinate(x0), coordinate(x1));
+    for (from, to) in edges {
+        let rise = to[1] - from[1];
+        let at = from[0] + (to[0] - from[0]) * ((y - from[1]) / rise);
+        // An edge all but level crosses the row anywhere: it says nothing about where.
+        if rise.abs() < 1e-3 || !at.is_finite() {
+            continue;
+        }
+        if rise > 0.0 { right = right.min(at + 1.5) } else { left = left.max(at - 1.5) }
+    }
+    if left >= right { (x0, x0) } else { (index(left.floor(), x1).max(x0), index(right.ceil(), x1)) }
+}
+
 /// The distance from `p` to the edge of a rounded box centred on the origin; negative inside.
 fn box_distance(p: [f32; 2], half: [f32; 2], radius: f32) -> f32 {
     let radius = radius.clamp(0.0, half[0].min(half[1]));
@@ -202,11 +220,20 @@ impl Bitmap {
             let span = [pa[0].min(pb[0]).min(pc[0]), pa[1].min(pb[1]).min(pc[1]), pa[0].max(pb[0]).max(pc[0]), pa[1].max(pb[1]).max(pc[1])];
             let Some([x0, y0, x1, y1]) = self.range(span, clip) else { continue };
             let edges = [(pb, pc), (pc, pa), (pa, pb)];
+            // One colour all over: nothing to work out for each pixel.
+            let flat = textured.is_none() && [cb, cc].iter().all(|other| other.map(f32::to_bits) == ca.map(f32::to_bits));
             for y in y0..y1 {
-                for x in x0..x1 {
+                let (from, to) = across(&edges, coordinate(y) + 0.5, x0, x1);
+                for x in from..to {
                     let p = [coordinate(x) + 0.5, coordinate(y) + 0.5];
                     let weights = edges.map(|(from, to)| (edge(from, to, p), forward(from, to)));
                     if weights.iter().any(|&(w, forward)| w < 0.0 || (w == 0.0 && !forward)) {
+                        continue;
+                    }
+                    if flat {
+                        if let Some(under) = self.px.get_mut(y * self.w + x) {
+                            blend(under, ca);
+                        }
                         continue;
                     }
                     let [wa, wb, wc] = weights.map(|(w, _)| w / area);
@@ -416,10 +443,14 @@ impl Bitmap {
     fn shrunk(&self, step: usize) -> Bitmap {
         let (w, h) = (self.w.div_ceil(step), self.h.div_ceil(step));
         let mut px = vec![CLEAR; w * h];
-        for (y, row) in self.px.chunks(self.w).enumerate() {
-            for (x, pixel) in row.iter().enumerate() {
-                if let Some(sum) = px.get_mut(y / step * w + x / step) {
-                    *sum = [0, 1, 2, 3].map(|c| sum[c] + pixel[c]);
+        for (rows, sums) in self.px.chunks(self.w * step).zip(px.chunks_exact_mut(w)) {
+            for row in rows.chunks(self.w) {
+                for (pixels, sum) in row.chunks(step).zip(sums.iter_mut()) {
+                    for pixel in pixels {
+                        for (sum, channel) in sum.iter_mut().zip(pixel) {
+                            *sum += channel;
+                        }
+                    }
                 }
             }
         }
@@ -435,17 +466,23 @@ impl Bitmap {
         let scale = 1.0 / coordinate(step);
         // Where each of this bitmap's columns lies among the small one's: the two columns and the share of the second.
         let across: Vec<(Option<usize>, Option<usize>, f32)> = (0..self.w).map(|x| between((coordinate(x) + 0.5) * scale - 0.5, small.w)).collect();
+        // The two rows of the small picture a row lies between, mixed; then only the columns are left to mix.
+        let mut mixed = vec![CLEAR; small.w];
         for (y, row) in self.px.chunks_mut(self.w).enumerate() {
             let (top, bottom, down) = between((coordinate(y) + 0.5) * scale - 0.5, small.h);
-            let line = |at: Option<usize>| at.and_then(|at| small.px.get(at * small.w..(at + 1) * small.w));
-            let (upper, lower) = (line(top), line(bottom));
+            mixed.fill(CLEAR);
+            for (at, share) in [(top, 1.0 - down), (bottom, down)] {
+                let line = at.map_or(&[][..], |at| line_of(&small.px, small.w, at));
+                for (sum, p) in mixed.as_flattened_mut().iter_mut().zip(line) {
+                    *sum += p * share;
+                }
+            }
             for (pixel, (left, right, along)) in row.iter_mut().zip(&across) {
-                let read = |line: Option<&[Pixel]>, at: &Option<usize>| line.zip(*at).and_then(|(line, at)| line.get(at)).copied().unwrap_or(CLEAR);
-                let (a, b, c, d) = (read(upper, left), read(upper, right), read(lower, left), read(lower, right));
-                *pixel = [0, 1, 2, 3].map(|i| {
-                    let (over, under) = (a[i] + (b[i] - a[i]) * along, c[i] + (d[i] - c[i]) * along);
-                    over + (under - over) * down
-                });
+                let read = |at: &Option<usize>| at.and_then(|at| mixed.get(at)).copied().unwrap_or(CLEAR);
+                let (a, b) = (read(left), read(right));
+                for ((slot, a), b) in pixel.iter_mut().zip(a).zip(b) {
+                    *slot = a + (b - a) * along;
+                }
             }
         }
     }
@@ -459,12 +496,16 @@ impl Bitmap {
             weighted_pass(&other, &mut self.px, self.w, self.h, &weights, true);
             return;
         }
-        for reach in box_reaches(sigma) {
-            if reach == 0 {
-                continue;
+        // Human: down three times, then the picture on its side and down three times more: the order of the
+        // passes makes no difference to the picture, and going down is the way that is fast.
+        let (w, h) = (self.w, self.h);
+        for (w, h) in [(w, h), (h, w)] {
+            for reach in box_reaches(sigma).into_iter().filter(|reach| *reach > 0) {
+                box_pass(&self.px, &mut other, w, h, reach);
+                std::mem::swap(&mut self.px, &mut other);
             }
-            box_pass(&self.px, &mut other, self.w, self.h, reach, false);
-            box_pass(&other, &mut self.px, self.w, self.h, reach, true);
+            turned(&self.px, &mut other, w, h);
+            std::mem::swap(&mut self.px, &mut other);
         }
     }
 
@@ -540,56 +581,131 @@ fn bell(sigma: f32) -> Vec<f32> {
 
 /// One weighted blur along the rows (or the columns, when `down`); `weights` run from the centre outwards.
 fn weighted_pass(from: &[Pixel], to: &mut [Pixel], w: usize, h: usize, weights: &[f32], down: bool) {
-    let (lines, length, step, stride) = if down { (w, h, w, 1) } else { (h, w, 1, w) };
-    for line in 0..lines {
-        let start = line * stride;
-        let get = |i: usize| from.get(start + i * step).copied().unwrap_or(CLEAR);
-        for i in 0..length {
-            let mut sum = CLEAR;
+    if down {
+        // Whole rows at a time, as `box_pass` goes down.
+        for (y, out) in to.chunks_exact_mut(w).enumerate().take(h) {
+            out.fill(CLEAR);
             for (distance, weight) in weights.iter().enumerate() {
-                let mut add = |p: Pixel| sum = [0, 1, 2, 3].map(|c| sum[c] + p[c] * weight);
-                if distance <= i {
-                    add(get(i - distance));
-                }
-                if distance > 0 && i + distance < length {
-                    add(get(i + distance));
+                let above = y.checked_sub(distance);
+                let below = (distance > 0 && y + distance < h).then_some(y + distance);
+                for row in above.into_iter().chain(below) {
+                    for (sum, p) in out.as_flattened_mut().iter_mut().zip(line_of(from, w, row)) {
+                        *sum += p * weight;
+                    }
                 }
             }
-            if let Some(slot) = to.get_mut(start + i * step) {
-                *slot = sum;
+        }
+        return;
+    }
+    for (from, to) in from.chunks_exact(w).zip(to.chunks_exact_mut(w)) {
+        to.fill(CLEAR);
+        // One weight at a time over the whole row: the row moved left and right by its distance.
+        for (distance, weight) in weights.iter().enumerate().take(w) {
+            let right = to.get_mut(distance..).unwrap_or_default().as_flattened_mut();
+            for (sum, p) in right.iter_mut().zip(from.as_flattened()) {
+                *sum += p * weight;
+            }
+            if distance > 0 {
+                for (sum, p) in to.as_flattened_mut().iter_mut().zip(from.get(distance..).unwrap_or_default().as_flattened()) {
+                    *sum += p * weight;
+                }
             }
         }
     }
 }
 
-/// One box blur along the rows (or the columns, when `down`): each pixel becomes the average of those within
-/// `reach` of it.
-// Agent: HOT-PATH; a running sum, so the cost doesn't grow with `reach`.
-fn box_pass(from: &[Pixel], to: &mut [Pixel], w: usize, h: usize, reach: usize, down: bool) {
-    let (lines, length, step, stride) = if down { (w, h, w, 1) } else { (h, w, 1, w) };
-    let scale = 1.0 / coordinate(2 * reach + 1);
-    for line in 0..lines {
-        let start = line * stride;
-        let get = |i: usize| from.get(start + i * step).copied().unwrap_or(CLEAR);
-        let mut sum = CLEAR;
-        for i in 0..reach.min(length) {
-            let p = get(i);
-            sum = [0, 1, 2, 3].map(|c| sum[c] + p[c]);
-        }
-        for i in 0..length {
-            if i + reach < length {
-                let p = get(i + reach);
-                sum = [0, 1, 2, 3].map(|c| sum[c] + p[c]);
-            }
-            if let Some(slot) = to.get_mut(start + i * step) {
-                *slot = sum.map(|c| (c * scale).max(0.0));
-            }
-            if i >= reach {
-                let p = get(i - reach);
-                sum = [0, 1, 2, 3].map(|c| sum[c] - p[c]);
+/// The channels of row `y` of a picture `w` pixels wide, one pixel's after the other's.
+// Human: as plain numbers in a line the processor adds up several at once, which it doesn't pixel by pixel.
+fn line_of(from: &[Pixel], w: usize, y: usize) -> &[f32] {
+    from.get(y * w..(y + 1) * w).unwrap_or_default().as_flattened()
+}
+
+/// Writes the picture `from`, `w` by `h`, on its side into `to`: its rows as columns.
+fn turned(from: &[Pixel], to: &mut [Pixel], w: usize, h: usize) {
+    /// The side of the squares it is turned in, small enough that both ends stay in the processor's cache.
+    const TILE: usize = 32;
+    for top in (0..h).step_by(TILE) {
+        for left in (0..w).step_by(TILE) {
+            for x in left..(left + TILE).min(w) {
+                for y in top..(top + TILE).min(h) {
+                    if let (Some(slot), Some(p)) = (to.get_mut(x * h + y), from.get(y * w + x)) {
+                        *slot = *p;
+                    }
+                }
             }
         }
     }
+}
+
+/// One box blur down the columns: each pixel becomes the average of those within `reach` of it.
+// Human: going down one column after another jumps a whole row of memory with every pixel, which the processor
+// waits for each time. Going down with a sum for every column at once reads the picture row by row, in the
+// order it lies in memory: the same sums, several times as fast.
+// Agent: HOT-PATH; a running sum, so the cost doesn't grow with `reach`.
+fn box_pass(from: &[Pixel], to: &mut [Pixel], w: usize, h: usize, reach: usize) {
+    let scale = 1.0 / coordinate(2 * reach + 1);
+    let mut sums = vec![0.0_f32; w * 4];
+    let add = |sums: &mut [f32], y: usize| {
+        for (sum, p) in sums.iter_mut().zip(line_of(from, w, y)) {
+            *sum += p;
+        }
+    };
+    for y in 0..reach.min(h) {
+        add(&mut sums, y);
+    }
+    for (y, out) in to.chunks_exact_mut(w).enumerate().take(h) {
+        if y + reach < h {
+            add(&mut sums, y + reach);
+        }
+        for (slot, sum) in out.as_flattened_mut().iter_mut().zip(&sums) {
+            *slot = (sum * scale).max(0.0);
+        }
+        if y >= reach {
+            for (sum, p) in sums.iter_mut().zip(line_of(from, w, y - reach)) {
+                *sum -= p;
+            }
+        }
+    }
+}
+
+/// `picture` at half its size, each pixel the average of the ones it stands for.
+// Human: a side with an odd number of pixels is halved with a share of three of them for each, so the
+// picture isn't moved by half a pixel each time.
+#[must_use]
+pub fn half(picture: &ColorImage) -> ColorImage {
+    /// For each pixel of a side of `n` halved: the first of the pixels it stands for, and their shares.
+    fn shares(n: usize) -> Vec<(usize, [f32; 3])> {
+        let out = (n / 2).max(1);
+        let wide = coordinate(n) / coordinate(out);
+        let share = |at: usize| {
+            let (start, end) = (coordinate(at) * wide, coordinate(at + 1) * wide);
+            let first = index(start.floor(), n - 1);
+            (first, [0, 1, 2].map(|i| (end.min(coordinate(first + i + 1)) - start.max(coordinate(first + i))).max(0.0) / wide))
+        };
+        (0..out).map(share).collect()
+    }
+    let [w, h] = picture.size;
+    if w == 0 || h == 0 {
+        return picture.clone();
+    }
+    let (across, down) = (shares(w), shares(h));
+    let mut pixels = Vec::with_capacity(across.len() * down.len());
+    for (top, rows) in &down {
+        for (left, columns) in &across {
+            let mut sum = CLEAR;
+            for (y, row) in rows.iter().enumerate().filter(|(_, share)| **share > 1e-4) {
+                for (x, column) in columns.iter().enumerate().filter(|(_, share)| **share > 1e-4) {
+                    // Rounding may name a pixel past the end: the last one stands for it.
+                    let at = (top + y).min(h - 1) * w + (left + x).min(w - 1);
+                    let p = picture.pixels.get(at).copied().unwrap_or_default().to_array();
+                    sum = [0, 1, 2, 3].map(|c| sum[c] + f32::from(p[c]) * row * column);
+                }
+            }
+            let [red, green, blue, alpha] = sum.map(|c| byte(c / 255.0));
+            pixels.push(Color32::from_rgba_premultiplied(red, green, blue, alpha));
+        }
+    }
+    ColorImage::new([across.len(), down.len()], pixels)
 }
 
 #[cfg(test)]
@@ -751,6 +867,60 @@ mod tests {
         assert!((bitmap.sample(0.5, 0.5)[3] - 1.0).abs() < 1e-6);
         assert!((bitmap.sample(2.0, 0.5)[3] - 0.5).abs() < 1e-6);
         assert!(bitmap.sample(-5.0, 0.5)[3].abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_slanted_triangle_is_painted_the_same_as_by_asking_every_pixel() {
+        for corners in [[[2.3, 1.1], [57.7, 9.2], [3.4, 40.6]], [[0.0, 0.0], [60.0, 59.0], [59.0, 60.0]], [[-20.0, 30.0], [90.0, 30.4], [10.0, 31.9]]]
+        {
+            let vertices = corners.map(|[x, y]| Vertex { pos: pos2(x, y), uv: WHITE_UV, color: Color32::WHITE });
+            let mesh = Mesh { indices: vec![0, 1, 2], vertices: vertices.to_vec(), ..Default::default() };
+            let mut painted = Bitmap::new(60, 60);
+            painted.triangles(&mesh, |p| [p.x, p.y], None, None, false);
+            let [a, b, c] = corners;
+            let turned = edge(a, b, c) < 0.0;
+            let (b, c) = if turned { (c, b) } else { (b, c) };
+            for (at, pixel) in painted.px.iter().enumerate() {
+                let p = [coordinate(at % 60) + 0.5, coordinate(at / 60) + 0.5];
+                let inside =
+                    [(b, c), (c, a), (a, b)].iter().all(|&(from, to)| edge(from, to, p) > 0.0 || (edge(from, to, p) == 0.0 && forward(from, to)));
+                assert_eq!(pixel[3] > 0.5, inside, "{corners:?} at {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_spreads_a_dot_the_same_across_as_down() {
+        for sigma in [0.8, 1.5, 3.0, 20.0] {
+            let mut dot = Bitmap::new(65, 41);
+            dot.px[20 * 65 + 32] = [1.0, 0.5, 0.25, 1.0];
+            dot.blur(sigma);
+            for by in 1..15 {
+                let (across, down) = (dot.px[20 * 65 + 32 + by], dot.px[(20 + by) * 65 + 32]);
+                assert!(
+                    (across[3] - down[3]).abs() < 2e-3 && (across[0] - down[0]).abs() < 2e-3,
+                    "sigma {sigma}, {by} away: {across:?} and {down:?}"
+                );
+                assert!((dot.px[20 * 65 + 32 - by][3] - across[3]).abs() < 2e-3);
+            }
+        }
+        let (mut on_its_side, wide) = (vec![CLEAR; 35 * 3], Bitmap { w: 35, h: 3, px: (0..35 * 3).map(|at| [coordinate(at); 4]).collect() });
+        turned(&wide.px, &mut on_its_side, 35, 3);
+        assert_eq!([on_its_side[0], on_its_side[1], on_its_side[3]], [[0.0; 4], [35.0; 4], [1.0; 4]]);
+    }
+
+    #[test]
+    fn a_halved_picture_keeps_its_middle_where_it_was_and_its_brightness() {
+        // Fine stripes become the grey they are from afar, not one of the stripes.
+        let stripes = ColorImage::new([8, 2], (0..16).map(|at| if at % 2 == 0 { Color32::WHITE } else { Color32::BLACK }).collect());
+        let small = half(&stripes);
+        assert_eq!(small.size, [4, 1]);
+        assert!(small.pixels.iter().all(|p| p.r().abs_diff(128) <= 1 && p.a() == 255));
+        // An odd side: a ramp is still a ramp about the same middle.
+        let ramp = ColorImage::new([5, 1], [0, 50, 100, 150, 200].map(Color32::from_gray).to_vec());
+        let small = half(&ramp);
+        assert_eq!(small.size, [2, 1]);
+        assert_eq!(u16::from(small.pixels[0].r()) + u16::from(small.pixels[1].r()), 200);
     }
 
     #[test]
