@@ -34,6 +34,8 @@ const EFFECT_SIDE: u32 = 1024;
 /// The most bytes of pictures kept, textures and copies for effects together, before the ones used longest
 /// ago are let go (mechanics.json: "picture memory budget"). Pictures on the canvas stay whatever they come to.
 pub const BUDGET: usize = 512 * 1024 * 1024;
+/// A picture's reduced copies end with the first whose longer side is no longer than this.
+const LEAST_SIDE: usize = 64;
 /// The most threads that read picture files at a time.
 const WORKERS: usize = 4;
 
@@ -74,13 +76,50 @@ struct Kept {
     /// Its texture, which lives as long as this.
     handle: TextureHandle,
     picture: Picture,
+    /// The textures of its reduced copies ([`Halves`]), which live as long as this too.
+    _halves: Vec<TextureHandle>,
     /// A copy of its pixels no larger than [`EFFECT_SIDE`] a side, for effects.
     small: Arc<ColorImage>,
-    /// What it takes: the texture and that copy.
+    /// What it takes: the textures and that copy.
     bytes: usize,
     /// When it was last asked for or seen on the canvas ([`Shelf::clock`]).
     used: u64,
 }
+
+/// A picture's texture at half its size, a quarter, and so on, for drawing it small.
+// Human: the graphics card mixes the four pixels around each point it draws. A photo shown at a tenth of its size
+// is then drawn from a few of its pixels and the rest are skipped: fine lines break up and shimmer as the
+// canvas moves. Drawn from the copy nearest the size on screen, every pixel of the photo counts.
+pub struct Halves {
+    /// The side of the picture's own texture, in pixels: of a square with as many.
+    side: f32,
+    /// The copies, the largest first; each half the size of the one before.
+    copies: Vec<TextureId>,
+}
+
+impl Halves {
+    /// The copy to draw the picture `whole` with when all of it would be `side` screen pixels a side.
+    #[must_use]
+    pub fn at(&self, whole: TextureId, side: f32) -> TextureId {
+        step_down(self.side, side).checked_sub(1).and_then(|at| self.copies.get(at).or(self.copies.last())).copied().unwrap_or(whole)
+    }
+}
+
+/// How often a picture `side` pixels a side is halved to be drawn `wanted` pixels a side.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=16 before the cast")]
+fn step_down(side: f32, wanted: f32) -> usize {
+    let by = (side / wanted.max(f32::MIN_POSITIVE)).log2();
+    if by.is_nan() { 0 } else { by.round().clamp(0.0, 16.0) as usize }
+}
+
+/// The side, in pixels, of a square with as many pixels as `picture`.
+fn side_of(picture: &ColorImage) -> f32 {
+    let [w, h] = picture.size.map(|side| u16::try_from(side).map_or(f32::from(u16::MAX), f32::from));
+    (w * h).sqrt()
+}
+
+/// The reduced copies of every picture kept, by its texture; shared with the canvas, which picks among them.
+pub type AllHalves = Arc<Mutex<HashMap<TextureId, Halves>>>;
 
 /// The pictures by file path, and what they come to.
 #[derive(Default)]
@@ -88,6 +127,8 @@ struct Shelf {
     files: HashMap<PathBuf, Entry>,
     /// The file each texture was made from.
     textures: HashMap<TextureId, PathBuf>,
+    /// See [`AllHalves`].
+    halves: AllHalves,
     /// Counts the times a picture was asked for.
     clock: u64,
     /// What the pictures kept take together.
@@ -178,6 +219,38 @@ impl ImageStore {
         }
     }
 
+    /// The pixels of a loaded picture to paint it from when all of it is `side` pixels a side: the whole
+    /// picture read from its file when the copy kept for effects is smaller than that, and either one reduced
+    /// until it is about that size. `whole` keeps what was read for the next to ask.
+    // Agent: BLOCKS on reading and decoding the file; for exports, not for the canvas.
+    pub fn pixels_at(&self, texture: TextureId, side: f32, whole: &RefCell<HashMap<TextureId, Arc<ColorImage>>>) -> Option<Arc<ColorImage>> {
+        let small = self.pixels(texture)?;
+        let mut pixels =
+            if side_of(&small) >= side || small.size.iter().max().is_some_and(|side| u32::try_from(*side).is_ok_and(|side| side < EFFECT_SIDE)) {
+                small
+            } else {
+                let known = whole.borrow().get(&texture).cloned();
+                known.unwrap_or_else(|| {
+                    let path = self.pictures.borrow().textures.get(&texture).cloned();
+                    // A file that went away since: what is kept of it has to do.
+                    let read = path
+                        .and_then(|path| read_file(&path, MAX_SIDE).and_then(|(picture, ..)| Ok(Arc::new(color_image(&picture)?))).ok())
+                        .unwrap_or(small);
+                    whole.borrow_mut().insert(texture, read.clone());
+                    read
+                })
+            };
+        for _ in 0..step_down(side_of(&pixels), side) {
+            pixels = Arc::new(crate::raster::half(&pixels));
+        }
+        Some(pixels)
+    }
+
+    /// The reduced copies of the pictures kept, for the canvas to pick from.
+    pub fn halves(&self) -> AllHalves {
+        self.pictures.borrow().halves.clone()
+    }
+
     /// From now on every picture is waited for, whoever asks: for a run that makes one picture of the
     /// window and ends (`--screenshot`), which must show the pictures themselves.
     pub fn wait_always(&self) {
@@ -227,6 +300,7 @@ impl ImageStore {
             }
             if let Some(Entry::Ready(kept)) = pictures.files.remove(&path) {
                 pictures.textures.remove(&kept.handle.id());
+                crate::app::lock(&pictures.halves).remove(&kept.handle.id());
                 pictures.bytes = pictures.bytes.saturating_sub(kept.bytes);
             }
         }
@@ -248,19 +322,27 @@ impl Shelf {
         // What was kept of the file before goes (nothing, but for a file read twice).
         if let Some(Entry::Ready(old)) = self.files.remove(&path) {
             self.textures.remove(&old.handle.id());
+            crate::app::lock(&self.halves).remove(&old.handle.id());
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         match read {
-            Ok(Decoded { pixels, small, width, height }) => {
+            Ok(Decoded { pixels, halves, small, width, height }) => {
                 // Human: a picture small enough to be its own copy for effects is one set of pixels, shared
                 // with the texture's while that is on its way to the graphics card.
                 // What it takes: the texture on the graphics card, and the copy that stays here.
-                let bytes = bytes_of(&pixels) + bytes_of(&small);
-                let handle = ctx.load_texture(path.display().to_string(), egui::ImageData::Color(pixels), TextureOptions::LINEAR);
+                let bytes = bytes_of(&pixels) + halves.iter().map(|half| bytes_of(half)).sum::<usize>() + bytes_of(&small);
+                let side = side_of(&pixels);
+                let load = |pixels| ctx.load_texture(path.display().to_string(), egui::ImageData::Color(pixels), TextureOptions::LINEAR);
+                let handle = load(pixels);
+                let halves: Vec<TextureHandle> = halves.into_iter().map(load).collect();
+                if !halves.is_empty() {
+                    let copies = halves.iter().map(TextureHandle::id).collect();
+                    crate::app::lock(&self.halves).insert(handle.id(), Halves { side, copies });
+                }
                 let picture = Picture { texture: handle.id(), width, height };
                 self.textures.insert(handle.id(), path.clone());
                 self.bytes += bytes;
-                self.files.insert(path, Entry::Ready(Kept { handle, picture, small, bytes, used: self.clock }));
+                self.files.insert(path, Entry::Ready(Kept { handle, picture, _halves: halves, small, bytes, used: self.clock }));
                 Found::Ready(picture)
             }
             Err(error) => {
@@ -318,6 +400,8 @@ fn start_readers(ctx: &egui::Context, arrivals: &Arc<AtomicU64>) -> Option<Reade
 struct Decoded {
     /// The picture, for its texture.
     pixels: Arc<ColorImage>,
+    /// It at half its size, a quarter, and so on down to [`LEAST_SIDE`].
+    halves: Vec<Arc<ColorImage>>,
     /// A copy no larger than [`EFFECT_SIDE`] a side; the picture itself when it is no larger.
     small: Arc<ColorImage>,
     /// Width of the file's picture in pixels.
@@ -376,21 +460,36 @@ fn local(url: &str) -> &str {
     }
 }
 
-/// Reads a picture file into egui's pixel format, with the file's own pixel size.
-fn decode(path: &Path, max_side: u32) -> Result<Decoded, Box<dyn std::error::Error>> {
+/// Reads a picture file, scaled down to `max_side` pixels a side, with the file's own width and height.
+fn read_file(path: &Path, max_side: u32) -> Result<(image::DynamicImage, u32, u32), Box<dyn std::error::Error>> {
     let picture = image::ImageReader::open(path)?.with_guessed_format()?.decode()?;
     let (width, height) = (picture.width(), picture.height());
     if width == 0 || height == 0 {
         return Err("the picture is empty".into());
     }
-    let picture = if width > max_side || height > max_side { picture.thumbnail(max_side, max_side) } else { picture };
+    Ok((if width > max_side || height > max_side { picture.thumbnail(max_side, max_side) } else { picture }, width, height))
+}
+
+/// Reads a picture file into egui's pixel format, with the file's own pixel size.
+fn decode(path: &Path, max_side: u32) -> Result<Decoded, Box<dyn std::error::Error>> {
+    let (picture, width, height) = read_file(path, max_side)?;
     let pixels = Arc::new(color_image(&picture)?);
+    let mut halves: Vec<Arc<ColorImage>> = Vec::new();
+    loop {
+        let last = halves.last().unwrap_or(&pixels);
+        // A side of one pixel can't be halved.
+        if last.size.iter().all(|side| *side <= LEAST_SIDE) || last.size.contains(&1) {
+            break;
+        }
+        let next = crate::raster::half(last);
+        halves.push(Arc::new(next));
+    }
     let small = if picture.width() > EFFECT_SIDE || picture.height() > EFFECT_SIDE {
         Arc::new(color_image(&picture.thumbnail(EFFECT_SIDE, EFFECT_SIDE))?)
     } else {
         pixels.clone()
     };
-    Ok(Decoded { pixels, small, width: narrow(f64::from(width)), height: narrow(f64::from(height)) })
+    Ok(Decoded { pixels, halves, small, width: narrow(f64::from(width)), height: narrow(f64::from(height)) })
 }
 
 /// A decoded picture in egui's pixel format.
@@ -452,6 +551,25 @@ mod tests {
             image::RgbaImage::from_pixel(side, side, image::Rgba([at * 40, 10, 200, 255])).save(folder.join(format!("{at}.png"))).unwrap();
         }
         folder
+    }
+
+    #[test]
+    fn a_picture_is_drawn_small_from_a_copy_near_that_size_and_exported_from_its_file() {
+        let (ctx, folder, store) = (egui::Context::default(), pictures("halves", 1, 2048), ImageStore::default());
+        let Found::Ready(picture) = store.get(&ctx, Some(&folder), "0.png", true) else { panic!("not read") };
+        let halves = store.halves();
+        let halves = crate::app::lock(&halves);
+        let copies = halves.get(&picture.texture).unwrap();
+        // 1024, 512, 256, 128 and 64 pixels a side.
+        assert_eq!(copies.copies.len(), 5);
+        assert_eq!(copies.at(picture.texture, 4000.0), picture.texture);
+        assert_eq!(copies.at(picture.texture, 1900.0), picture.texture);
+        assert_eq!(copies.at(picture.texture, 500.0), copies.copies[1]);
+        assert_eq!(copies.at(picture.texture, 0.5), copies.copies[4]);
+        let whole = RefCell::default();
+        assert_eq!(store.pixels_at(picture.texture, 2000.0, &whole).unwrap().size, [2048, 2048]);
+        assert_eq!(store.pixels_at(picture.texture, 250.0, &whole).unwrap().size, [256, 256]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// Asks for `url` until it is no longer on its way; what it then is.
@@ -545,7 +663,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let good = folder.join("two-by-one.png");
         image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128]).unwrap().save(&good).unwrap();
-        let Decoded { pixels, small, width, height } = decode(&good, MAX_SIDE).unwrap();
+        let Decoded { pixels, small, width, height, .. } = decode(&good, MAX_SIDE).unwrap();
         assert_eq!((pixels.size, small.size, width, height), ([2, 1], [2, 1], 2.0, 1.0));
         let bad = folder.join("broken.png");
         std::fs::write(&bad, b"not a picture").unwrap();

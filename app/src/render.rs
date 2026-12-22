@@ -99,6 +99,33 @@ enum Item {
     Shadow { rect: Rect, radius: f32, offset: Point, blur: f32, color: Color32, clip: Option<Rect> },
 }
 
+/// What a mesh is drawn with, as far as it has been looked at.
+// Human: kept beside the item, since looking into the mesh of every item is most of what a frame of a large
+// design would wait for.
+// Agent: one byte on purpose: an edit moves every item of the list, and measured, 24 more bytes an item tripled
+// the time of the frame after a drag step.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Draws {
+    #[default]
+    Unknown,
+    /// It has no triangles.
+    Nothing,
+    /// Its colours alone.
+    Colors,
+    /// A texture of its own.
+    Picture,
+}
+
+impl Draws {
+    fn of(mesh: &Mesh) -> Self {
+        match (mesh.indices.is_empty(), mesh.texture_id == egui::TextureId::default()) {
+            (true, _) => Draws::Nothing,
+            (false, true) => Draws::Colors,
+            (false, false) => Draws::Picture,
+        }
+    }
+}
+
 /// What was worked out from a mesh item's triangles, kept with the item.
 // Human: a design with hundreds of glass panes asks of every mesh behind each pane where it lies and what it
 // looks like. Going through a mesh's corners for every pane that asks was most of a build of a large design.
@@ -106,6 +133,8 @@ enum Item {
 struct Memo {
     /// The part of the document the mesh paints on.
     extent: std::cell::Cell<Option<Rect>>,
+    /// What the mesh is drawn with.
+    draws: std::cell::Cell<Draws>,
     /// A hash of the mesh's look at so many painted pixels per unit (the bits of that number, then the hash).
     look: std::cell::Cell<Option<(u32, u64)>>,
 }
@@ -429,6 +458,8 @@ pub struct DisplayList {
     arrivals: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// See `arrivals`.
     arrivals_seen: u64,
+    /// The reduced copies of the design's pictures, to draw them small ([`crate::images::Halves`]).
+    halves: crate::images::AllHalves,
     /// The copies of the scene's top-level nodes that builds beside the window work on, each with the
     /// stamp its node had when it was copied: a node is copied again only when its stamp is another one.
     frozen: Vec<(u64, std::sync::Arc<SceneNode>)>,
@@ -460,64 +491,151 @@ pub struct DisplayList {
     moved: std::cell::RefCell<Moved>,
 }
 
-/// The meshes of the last frame in screen coordinates, kept for the next one.
-// Human: most frames show the design where the frame before showed it (a chat animates, a cursor blinks).
-// Moving every mesh to the screen anew each time was most of such a frame, so the moved meshes are kept, one
-// per item, for as long as the camera and the canvas's place in the window stay as they are.
-// Human: while the camera moves (a pan, a zoom) every frame is another look, and meshes kept for it would be
-// thrown away with the next: measured, that made a panning frame half again as slow. So nothing is kept in
-// the first frame of a look, only from the second one on, when the look has shown that it stays.
-// Agent: a slot holds the mesh it was moved from too, and counts only while the item still has that very
-// mesh (a rebuilt item has another). An item that is not drawn in a frame gives its slot up, so no more is
-// kept than is on screen.
+/// A batch with more corners than this is kept a mesh of its own (see [`DisplayList::draw`]).
+const LARGE_BATCH: usize = 10_000;
+/// How much wider, in screen points, a large batch's clip is than the canvas's own (see [`DisplayList::draw`]).
+const CLIP_APART: f32 = 0.001;
+
+/// The meshes of the last frame in screen coordinates, joined into batches and kept for the next one.
+// Human: a design is thousands of small meshes. Handed to egui one by one, each is a piece of memory of its
+// own, is gone through once to see whether it is on screen, and is then copied: measured, that was more than
+// half of a frame. So meshes that follow each other with the same clip and texture are joined into one.
+// Human: most frames show the design where the frame before showed it (a chat animates, a cursor blinks); its
+// batches are then handed over again as they are. While the camera moves, the batches are mostly made of the
+// same meshes still: only where their corners lie on the screen is worked out anew, from one list of where they
+// lie in the document, without going back to the meshes.
+// Agent: a batch holds the meshes it was made from, and counts only while it is made of those very meshes (a
+// rebuilt item has another).
 #[derive(Default)]
 struct Moved {
-    /// The camera and view the slots were moved for.
+    /// The camera and view the batches were moved for.
     seen: Option<(Camera, egui::Rect)>,
-    /// Whether this frame's meshes are kept: the look is the one of the frame before.
+    /// Whether this frame's look is the one of the frame before.
     keeping: bool,
-    /// For each item of the list: the mesh it was moved from, and the moved one.
-    slots: Vec<Option<(std::sync::Arc<Mesh>, std::sync::Arc<Mesh>)>>,
+    batches: Vec<Batch>,
+    /// How many batches this frame has so far.
+    used: usize,
+}
+
+/// Meshes joined into one.
+#[derive(Default)]
+struct Batch {
+    /// What it was made from.
+    from: Vec<std::sync::Arc<Mesh>>,
+    /// Where its corners lie in the document.
+    places: Vec<Pos2>,
+    /// The joined mesh in screen coordinates.
+    mesh: std::sync::Arc<Mesh>,
+}
+
+impl Batch {
+    /// Makes the batch of `meshes`, with room for them; where they lie on the screen is still to be said.
+    fn fill(&mut self, meshes: &[&std::sync::Arc<Mesh>], texture: egui::TextureId) {
+        // The memory of the batch is used again, unless somebody still has it.
+        if std::sync::Arc::get_mut(&mut self.mesh).is_none() {
+            self.mesh = std::sync::Arc::default();
+        }
+        let mesh = std::sync::Arc::make_mut(&mut self.mesh);
+        mesh.clear();
+        mesh.texture_id = texture;
+        self.places.clear();
+        self.from.clear();
+        self.from.extend(meshes.iter().map(|part| std::sync::Arc::clone(part)));
+        let corners = meshes.iter().map(|part| part.vertices.len()).sum();
+        mesh.vertices.reserve(corners);
+        self.places.reserve(corners);
+        mesh.indices.reserve(meshes.iter().map(|part| part.indices.len()).sum());
+        for part in meshes {
+            let first = u32::try_from(mesh.vertices.len()).unwrap_or(0);
+            mesh.indices.extend(part.indices.iter().map(|index| index + first));
+            mesh.vertices.extend_from_slice(&part.vertices);
+            self.places.extend(part.vertices.iter().map(|v| v.pos));
+        }
+    }
+
+    /// Puts the meshes of `meshes` that are others than the batch was made from in their places. `false`, with
+    /// nothing changed, when they don't fit there and the batch has to be filled anew.
+    // Human: a drag makes one layer's meshes anew, as large as before; the thousands beside them stay.
+    fn patch(&mut self, meshes: &[&std::sync::Arc<Mesh>], texture: egui::TextureId, to_screen: &impl Fn(Pos2) -> Pos2) -> bool {
+        let fits = |(had, has): (&std::sync::Arc<Mesh>, &&std::sync::Arc<Mesh>)| {
+            std::sync::Arc::ptr_eq(had, has) || (had.vertices.len() == has.vertices.len() && had.indices.len() == has.indices.len())
+        };
+        if self.from.len() != meshes.len() || self.mesh.texture_id != texture || !self.from.iter().zip(meshes).all(fits) {
+            return false;
+        }
+        let mesh = std::sync::Arc::make_mut(&mut self.mesh);
+        let (mut corner, mut index) = (0, 0);
+        for (had, has) in self.from.iter_mut().zip(meshes) {
+            let (corners, indices) = (corner + has.vertices.len(), index + has.indices.len());
+            if !std::sync::Arc::ptr_eq(had, has) {
+                let first = u32::try_from(corner).unwrap_or(0);
+                let slots = mesh.vertices.get_mut(corner..corners).unwrap_or_default().iter_mut();
+                let places = self.places.get_mut(corner..corners).unwrap_or_default().iter_mut();
+                for ((slot, place), v) in slots.zip(places).zip(&has.vertices) {
+                    *slot = Vertex { pos: to_screen(v.pos), ..*v };
+                    *place = v.pos;
+                }
+                for (slot, at) in mesh.indices.get_mut(index..indices).unwrap_or_default().iter_mut().zip(&has.indices) {
+                    *slot = at + first;
+                }
+                *had = std::sync::Arc::clone(has);
+            }
+            (corner, index) = (corners, indices);
+        }
+        true
+    }
+
+    /// Moves every corner to where it lies on the screen.
+    fn place(&mut self, to_screen: &impl Fn(Pos2) -> Pos2) {
+        for (v, place) in std::sync::Arc::make_mut(&mut self.mesh).vertices.iter_mut().zip(&self.places) {
+            v.pos = to_screen(*place);
+        }
+    }
 }
 
 impl Moved {
-    /// Starts a frame of a list of `len` items seen through `camera` in `view`: another look empties it.
-    fn begin(&mut self, camera: &Camera, view: egui::Rect, len: usize) {
+    /// Starts a frame seen through `camera` in `view`.
+    fn begin(&mut self, camera: &Camera, view: egui::Rect) {
         self.keeping = self.seen == Some((*camera, view));
-        if !self.keeping {
-            self.slots.clear();
-            self.seen = Some((*camera, view));
-            return;
-        }
-        self.slots.resize_with(len, || None);
+        self.seen = Some((*camera, view));
+        self.used = 0;
     }
 
-    /// Item `at` is not drawn as a mesh in this frame.
-    fn skip(&mut self, at: usize) {
-        if let Some(slot) = self.slots.get_mut(at) {
-            *slot = None;
-        }
+    /// Ends a frame: batches it had no use for go.
+    fn end(&mut self) {
+        self.batches.truncate(self.used);
     }
 
-    /// `mesh` (item `at`) in screen coordinates: the one kept, or made with `to_screen` and kept.
-    fn of(&mut self, at: usize, mesh: &std::sync::Arc<Mesh>, to_screen: impl Fn(Pos2) -> Pos2) -> std::sync::Arc<Mesh> {
-        if let Some(Some((from, there))) = self.slots.get(at)
-            && std::sync::Arc::ptr_eq(from, mesh)
-        {
-            return there.clone();
+    /// `meshes` as one, drawn with `texture`, in screen coordinates: the batch kept, or made with `to_screen`.
+    fn join(&mut self, meshes: &[&std::sync::Arc<Mesh>], texture: egui::TextureId, to_screen: impl Fn(Pos2) -> Pos2) -> std::sync::Arc<Mesh> {
+        if self.batches.len() <= self.used {
+            self.batches.push(Batch::default());
         }
-        let mut there = Mesh::clone(mesh);
-        for v in &mut there.vertices {
-            v.pos = to_screen(v.pos);
+        let Some(batch) = self.batches.get_mut(self.used) else { return std::sync::Arc::default() };
+        self.used += 1;
+        let same = batch.from.len() == meshes.len() && batch.from.iter().zip(meshes).all(|(had, has)| std::sync::Arc::ptr_eq(had, has));
+        let ready = (same && batch.mesh.texture_id == texture) || batch.patch(meshes, texture, &to_screen);
+        if !ready {
+            batch.fill(meshes, texture);
         }
-        let there = std::sync::Arc::new(there);
-        if self.keeping
-            && let Some(slot) = self.slots.get_mut(at)
-        {
-            *slot = Some((mesh.clone(), there.clone()));
+        if !ready || !self.keeping {
+            batch.place(&to_screen);
         }
-        there
+        batch.mesh.clone()
     }
+}
+
+/// The side, in document units, of a square as large as all of the picture that `mesh` shows (a part of) would
+/// be; `None` for a mesh that shows none.
+fn picture_side(mesh: &Mesh) -> Option<f32> {
+    let area = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+    let (mut shown, mut of) = (0.0, 0.0);
+    for corners in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = corners.map(|index| usize::try_from(index).ok().and_then(|index| mesh.vertices.get(index)).copied().unwrap_or_default());
+        shown += area(a.pos.into(), b.pos.into(), c.pos.into());
+        of += area(a.uv.into(), b.uv.into(), c.uv.into());
+    }
+    (shown > 0.0 && of > 0.0).then(|| (shown / of).sqrt())
 }
 
 /// What a build needs besides the scene: the design's pictures, and the pictures effects were baked into.
@@ -967,6 +1085,7 @@ impl DisplayList {
             // Pictures read for layers that are gone meanwhile are taken in too, so they count and can go.
             works.images.take_in(ctx);
             (self.arrivals, self.arrivals_seen) = (works.images.arrivals(), arrived);
+            self.halves = works.images.halves();
             self.waiting = self.parts.iter().any(|part| part.waiting);
             // Human: pictures no longer on the canvas go once they take more than their budget together.
             // Nothing else draws with them: a build beside the window was called off above.
@@ -1220,55 +1339,97 @@ impl DisplayList {
     }
 
     /// Draws everything visible in `view` (screen rectangle) through `camera`.
-    // Agent: HOT-PATH per frame; ALLOCATES a transformed mesh per visible item only in the first frame of a
-    // look (see [`Moved`]); the frames after hand egui the ones kept.
+    // Agent: HOT-PATH per frame; moves the batches of [`Moved`] when the look is another one than the frame
+    // before's; the frames after hand egui the ones kept.
     pub fn draw(&self, painter: &Painter, camera: &Camera, view: egui::Rect) {
         let visible = view_to_doc(camera, view);
         // Pixels of the screen per document unit.
         let shown_px = camera.zoom * painter.ctx().pixels_per_point();
         self.warmth.begin(painter.ctx());
-        let to_screen = |p: Pos2| screen(camera, view, Point::new(p.x, p.y));
+        let halves = crate::app::lock(&self.halves);
         let mut moved = self.moved.borrow_mut();
-        moved.begin(camera, view, self.items.len());
-        for (at, item) in self.items.iter().enumerate() {
+        moved.begin(camera, view);
+        // The meshes gathered for the next batch, and the clip and texture they share.
+        let mut run: Vec<&std::sync::Arc<Mesh>> = Vec::new();
+        let mut look = (None, egui::TextureId::default());
+        let mut flush = |run: &mut Vec<&std::sync::Arc<Mesh>>, (clip, texture): (Option<Rect>, egui::TextureId)| {
+            if !run.is_empty() {
+                let joined = moved.join(run, texture, |p| screen(camera, view, Point::new(p.x, p.y)));
+                let painter = clipped(painter, camera, view, clip);
+                // Human: egui puts shapes that share a clip into one mesh. The few triangles drawn after a
+                // batch would make that mesh outgrow its memory, and all of it is copied to a larger piece.
+                // With a clip a hair wider than theirs (far less than a pixel) a large batch stays by itself.
+                let mut clip = painter.clip_rect();
+                if joined.vertices.len() > LARGE_BATCH {
+                    clip.max.x += CLIP_APART;
+                }
+                painter.with_clip_rect(clip).add(Shape::Mesh(joined));
+                run.clear();
+            }
+        };
+        for item in &self.items {
             match item {
-                Item::Mesh { mesh, bounds, clip, .. } => {
+                Item::Mesh { mesh, bounds, clip, memo } => {
+                    if !bounds.intersects(&visible) {
+                        continue;
+                    }
+                    if memo.draws.get() == Draws::Unknown {
+                        memo.draws.set(Draws::of(mesh));
+                    }
                     // Human: a mesh without triangles (a picture fill on a frame with no height) must not
                     // reach the GPU, which refuses to draw nothing and would end the app.
-                    if !bounds.intersects(&visible) || mesh.indices.is_empty() {
-                        moved.skip(at);
+                    if memo.draws.get() == Draws::Nothing {
                         continue;
                     }
                     // Human: zoomed far out, most of a large design's layers are smaller than a pixel: an
                     // icon is a speck, and thousands of specks cost as much to draw as thousands of icons.
                     // A mesh under a pixel both ways is left out. (A hairline is long one way and stays.)
                     if bake::extent(item).is_some_and(|painted| too_small(painted.w.max(painted.h), shown_px)) {
-                        moved.skip(at);
                         continue;
                     }
-                    clipped(painter, camera, view, *clip).add(Shape::Mesh(moved.of(at, mesh, to_screen)));
+                    let mut texture = if memo.draws.get() == Draws::Picture { mesh.texture_id } else { egui::TextureId::default() };
+                    if memo.draws.get() == Draws::Picture
+                        && let Some(copies) = halves.get(&texture)
+                        && let Some(side) = picture_side(mesh)
+                    {
+                        texture = copies.at(texture, side * shown_px);
+                    }
+                    if look != (*clip, texture) {
+                        flush(&mut run, look);
+                        look = (*clip, texture);
+                    }
+                    run.push(mesh);
                 }
                 Item::Text { text, bounds, clip } => {
-                    moved.skip(at);
-                    if bounds.intersects(&visible) {
+                    if bounds.intersects(&visible) && text_shows(text, camera) {
+                        flush(&mut run, look);
                         draw_text(&clipped(painter, camera, view, *clip), camera, view, text, !self.zooming, &self.warmth);
                     }
                 }
                 Item::Shadow { rect, radius, offset, blur, color, clip } => {
-                    moved.skip(at);
-                    if !rect.intersects(&visible) || too_small(rect.w.max(rect.h) + blur, shown_px) {
+                    // The shadow may be on screen when its layer is not.
+                    if !bake::extent(item).is_some_and(|painted| painted.intersects(&visible)) || too_small(rect.w.max(rect.h) + blur, shown_px) {
                         continue;
                     }
-                    let z = camera.zoom;
-                    let min = screen(camera, view, Point::new(rect.x, rect.y));
-                    let r = egui::Rect::from_min_size(min, egui::vec2(rect.w * z, rect.h * z));
-                    let shadow =
-                        egui::epaint::Shadow { offset: [to_i8(offset.x * z), to_i8(offset.y * z)], blur: to_u8(*blur * z), spread: 0, color: *color };
-                    clipped(painter, camera, view, *clip).add(shadow.as_shape(r, egui::CornerRadius::same(to_u8(*radius * z))));
+                    flush(&mut run, look);
+                    clipped(painter, camera, view, *clip).add(soft_shadow(camera, view, rect, *radius, *offset, *blur, *color));
                 }
             }
         }
+        flush(&mut run, look);
+        moved.end();
     }
+}
+
+/// The soft shadow of a box on the screen.
+// Human: egui's own `Shadow` keeps its offset and blur in whole points up to 127 and 255. A shadow then jumped
+// from point to point under a zoom, and zoomed in it stayed behind its layer and lost its softness. The
+// shape it makes of them takes any number, so it is made here.
+fn soft_shadow(camera: &Camera, view: egui::Rect, rect: &Rect, radius: f32, offset: Point, blur: f32, color: Color32) -> egui::epaint::RectShape {
+    let z = camera.zoom;
+    let min = screen(camera, view, Point::new(rect.x + offset.x, rect.y + offset.y));
+    let r = egui::Rect::from_min_size(min, egui::vec2(rect.w * z, rect.h * z));
+    egui::epaint::RectShape::filled(r, egui::CornerRadius::same(to_u8(radius * z)), color).with_blur_width(blur * z).with_round_to_pixels(false)
 }
 
 /// A painter clipped to `clip` (document coordinates) within the canvas.
@@ -1289,13 +1450,7 @@ fn zoom_bucket(zoom: f32) -> i32 {
     zoom.max(1e-3).log2().round() as i32
 }
 
-/// A screen offset as egui's shadow offset (−128..=127 points).
-#[expect(clippy::cast_possible_truncation, reason = "clamped to the i8 range before the cast")]
-fn to_i8(v: f32) -> i8 {
-    v.round().clamp(-128.0, 127.0) as i8
-}
-
-/// A screen length as egui's shadow and corner sizes (0..=255 points).
+/// A screen length as egui's corner sizes (0..=255 points).
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to the u8 range before the cast")]
 pub fn to_u8(v: f32) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
@@ -1389,30 +1544,28 @@ impl Brush {
             Brush::Pattern(pattern) => pattern.color,
             // Human: a picture's own colours come from its texture; the vertex colour only carries the opacity.
             Brush::Image { opacity, .. } => Rgba::WHITE.with_opacity(*opacity),
-            Brush::Gradient { kind, center, size, rotation, stops, opacity } => {
-                let (dx, dy) = (u - center.x, v - center.y);
-                let t = match kind {
-                    // Human: 0° points up and angles turn counter-clockwise (schema); the gradient runs from the
-                    // far end of its length (stop 0) to the near end (stop 1), like CSS `linear-gradient(0deg)`.
-                    GradientKind::Linear => {
-                        let (sin, cos) = rotation.to_radians().sin_cos();
-                        let dir = (-sin, -cos);
-                        (dx * dir.0 + dy * dir.1) / size.y.max(1e-4) + 0.5
-                    }
-                    GradientKind::Radial => ((dx / (size.x / 2.0).max(1e-4)).powi(2) + (dy / (size.y / 2.0).max(1e-4)).powi(2)).sqrt(),
-                    GradientKind::Angular => {
-                        let angle = (-dx).atan2(-dy).to_degrees() - rotation;
-                        angle.rem_euclid(360.0) / 360.0
-                    }
-                };
-                gradient_at(stops, t).with_opacity(*opacity)
-            }
+            Brush::Gradient { stops, opacity, .. } => gradient_at(stops, self.along(u, v)).with_opacity(*opacity),
         }
     }
 
-    /// Whether the colour changes across the shape in a way flat triangles can't show.
-    fn is_gradient(&self) -> bool {
-        matches!(self, Brush::Gradient { .. })
+    /// How far along a gradient a point lies: 0 at its start, 1 at its end.
+    fn along(&self, u: f32, v: f32) -> f32 {
+        let Brush::Gradient { kind, center, size, rotation, .. } = self else { return 0.0 };
+        let (dx, dy) = (u - center.x, v - center.y);
+        match kind {
+            // Human: 0° points up and angles turn counter-clockwise (schema); the gradient runs from the
+            // far end of its length (stop 0) to the near end (stop 1), like CSS `linear-gradient(0deg)`.
+            GradientKind::Linear => {
+                let (sin, cos) = rotation.to_radians().sin_cos();
+                let dir = (-sin, -cos);
+                (dx * dir.0 + dy * dir.1) / size.y.max(1e-4) + 0.5
+            }
+            GradientKind::Radial => ((dx / (size.x / 2.0).max(1e-4)).powi(2) + (dy / (size.y / 2.0).max(1e-4)).powi(2)).sqrt(),
+            GradientKind::Angular => {
+                let angle = (-dx).atan2(-dy).to_degrees() - rotation;
+                angle.rem_euclid(360.0) / 360.0
+            }
+        }
     }
 }
 
@@ -2144,10 +2297,7 @@ impl Builder<'_> {
         if let Brush::Pattern(pattern) = brush {
             return Some(pattern.mesh(&buffers, size, self.tolerance_for(to_doc), to_doc, opacity));
         }
-        if brush.is_gradient() {
-            subdivide(&mut buffers, size.0.max(size.1) / 24.0);
-        }
-        Some(colored_mesh(&buffers, brush, size, to_doc, opacity))
+        Some(colored_mesh(buffers, brush, size, to_doc, opacity, self.tolerance_for(to_doc)))
     }
 
     /// Curve tolerance in local units: the screen tolerance divided by how much the node is scaled.
@@ -2207,7 +2357,7 @@ impl Builder<'_> {
             .is_ok()
         {
             out.push(Item::Mesh {
-                mesh: colored_mesh(&buffers, brush, (scene.local.w, scene.local.h), &scene.to_doc, opacity).into(),
+                mesh: colored_mesh(buffers, brush, (scene.local.w, scene.local.h), &scene.to_doc, opacity, self.tolerance_for(&scene.to_doc)).into(),
                 bounds,
                 clip,
                 memo: Memo::default(),
@@ -2257,50 +2407,170 @@ fn intersect(a: &Rect, b: &Rect) -> Rect {
     Rect::new(x, y, (a.right().min(b.right()) - x).max(0.0), (a.bottom().min(b.bottom()) - y).max(0.0))
 }
 
-/// Splits triangles until no edge is longer than `max_len`, so per-vertex gradient colours look smooth.
-fn subdivide(buffers: &mut VertexBuffers<[f32; 2], u32>, max_len: f32) {
-    let max_len = max_len.max(0.5);
-    for _ in 0..4 {
+/// How many pieces the edge of a triangle in a round gradient is at least split into along the shape's longer side.
+const GRADIENT_PIECES: f32 = 24.0;
+/// The shortest edge that is split because the colour between its ends is another one than its triangle would
+/// show, in curve tolerances (a quarter of a pixel each).
+const GRADIENT_FINEST: f32 = 6.0;
+/// The most a colour channel in the middle of an edge may be off before the edge is split.
+const GRADIENT_OFF: u8 = 3;
+/// A shape's triangles are not split any more once they have this many corners between them.
+const GRADIENT_CORNERS: usize = 200_000;
+
+/// Splits triangles until those of a round gradient look smooth: until no edge is longer than `coarse`, and none
+/// longer than `fine` has another colour in its middle than the one between its ends'.
+// Human: the graphics card mixes the colours of a triangle's corners across it, so a triangle may only cover
+// what changes evenly. Where the colours turn quickly or jump the triangles get small, and stay large elsewhere.
+// Agent: an edge is split or not by itself alone, and its middle is one corner for both triangles beside it,
+// so the triangles fit together without gaps.
+fn subdivide(buffers: &mut VertexBuffers<[f32; 2], u32>, coarse: f32, fine: f32, color: &dyn Fn([f32; 2]) -> Rgba) {
+    let (coarse, fine) = (coarse.max(0.5), fine.max(1e-3));
+    for _ in 0..10 {
+        let mut middles: std::collections::HashMap<(u32, u32), Option<u32>> = std::collections::HashMap::new();
         let mut next = Vec::with_capacity(buffers.indices.len() * 2);
-        let mut changed = false;
         for &[a, b, c] in buffers.indices.as_chunks::<3>().0 {
-            let p = |i: u32| buffers.vertices.get(usize::try_from(i).unwrap_or(usize::MAX)).copied().unwrap_or([0.0, 0.0]);
-            let (pa, pb, pc) = (p(a), p(b), p(c));
-            let long = |u: [f32; 2], v: [f32; 2]| ((u[0] - v[0]).powi(2) + (u[1] - v[1]).powi(2)).sqrt() > max_len;
-            if !(long(pa, pb) || long(pb, pc) || long(pc, pa)) {
-                next.extend_from_slice(&[a, b, c]);
-                continue;
-            }
-            changed = true;
-            let mut mid = |u: [f32; 2], v: [f32; 2]| {
-                buffers.vertices.push([f32::midpoint(u[0], v[0]), f32::midpoint(u[1], v[1])]);
-                u32::try_from(buffers.vertices.len() - 1).unwrap_or(0)
+            let mut middle = |from: u32, to: u32| {
+                *middles.entry((from.min(to), from.max(to))).or_insert_with(|| {
+                    let at = |i: u32| buffers.vertices.get(usize::try_from(i).unwrap_or(usize::MAX)).copied().unwrap_or_default();
+                    let (p, q) = (at(from), at(to));
+                    let half = [f32::midpoint(p[0], q[0]), f32::midpoint(p[1], q[1])];
+                    let long = (p[0] - q[0]).hypot(p[1] - q[1]);
+                    let off = || {
+                        let (between, there) = (color(p).lerp(color(q), 0.5), color(half));
+                        let channels = [(between.r, there.r), (between.g, there.g), (between.b, there.b), (between.a, there.a)];
+                        channels.iter().any(|(a, b)| a.abs_diff(*b) > GRADIENT_OFF)
+                    };
+                    (long > coarse || (long > fine && off())).then(|| {
+                        buffers.vertices.push(half);
+                        u32::try_from(buffers.vertices.len() - 1).unwrap_or(0)
+                    })
+                })
             };
-            let (ab, bc, ca) = (mid(pa, pb), mid(pb, pc), mid(pc, pa));
-            next.extend_from_slice(&[a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
+            match (middle(a, b), middle(b, c), middle(c, a)) {
+                (None, None, None) => next.extend_from_slice(&[a, b, c]),
+                (Some(ab), None, None) => next.extend_from_slice(&[a, ab, c, ab, b, c]),
+                (None, Some(bc), None) => next.extend_from_slice(&[a, b, bc, a, bc, c]),
+                (None, None, Some(ca)) => next.extend_from_slice(&[a, b, ca, ca, b, c]),
+                (Some(ab), Some(bc), None) => next.extend_from_slice(&[ab, b, bc, a, ab, bc, a, bc, c]),
+                (None, Some(bc), Some(ca)) => next.extend_from_slice(&[bc, c, ca, a, b, bc, a, bc, ca]),
+                (Some(ab), None, Some(ca)) => next.extend_from_slice(&[a, ab, ca, ab, b, c, ab, c, ca]),
+                (Some(ab), Some(bc), Some(ca)) => next.extend_from_slice(&[a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]),
+            }
         }
+        let changed = next.len() != buffers.indices.len();
         buffers.indices = next;
-        if !changed || buffers.indices.len() > 200_000 {
+        if !changed || buffers.indices.len() > GRADIENT_CORNERS {
             break;
         }
     }
 }
 
-fn colored_mesh(buffers: &VertexBuffers<[f32; 2], u32>, brush: &Brush, size: (f32, f32), to_doc: &Affine, opacity: f32) -> Mesh {
+/// A run of a straight gradient over which its colour changes evenly: where it starts and ends along the
+/// gradient, and the colours there.
+type Band = (f32, f32, Rgba, Rgba);
+
+/// The bands of a gradient with `stops`, from before the first stop to past the last.
+fn bands(stops: &[(f32, Rgba)]) -> Vec<Band> {
+    /// How many pieces a run is in whose opacity changes: a faded colour doesn't change evenly.
+    const FADE_PIECES: u8 = 8;
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else { return Vec::new() };
+    let mut bands = vec![(f32::NEG_INFINITY, first.0, first.1, first.1)];
+    for pair in stops.windows(2) {
+        let [(from, start), (to, end)] = [pair[0], pair[1]];
+        let pieces = if start.a == end.a { 1 } else { FADE_PIECES };
+        let at = |piece: u8| f32::from(piece) / f32::from(pieces);
+        // The ends are the stops' own places to the last digit, so the bands meet.
+        let place = |piece: u8| if piece == pieces { to } else { from + (to - from) * at(piece) };
+        bands.extend((0..pieces).map(|piece| (place(piece), place(piece + 1), start.lerp(end, at(piece)), start.lerp(end, at(piece + 1)))));
+    }
+    bands.push((last.0, f32::INFINITY, last.1, last.1));
+    bands.retain(|(from, to, ..)| from < to);
+    bands
+}
+
+/// Triangles cut along the stops of a straight gradient: each piece lies between two stops, where the colour
+/// changes evenly, so its corners' colours say it exactly. `along` is how far along the gradient a point lies,
+/// `corner` makes a corner of a point and its colour.
+// Human: this draws a colour that jumps from one stop to the next as a clean line, at any zoom and angle, with
+// far fewer triangles than a grid fine enough to hint at it.
+// Agent: every cut is worked out on the triangle's own edges, from the end nearer the gradient's start, so
+// both triangles beside an edge are cut at the very same points.
+fn banded(
+    buffers: &VertexBuffers<[f32; 2], u32>,
+    stops: &[(f32, Rgba)],
+    along: &dyn Fn([f32; 2]) -> f32,
+    corner: &dyn Fn([f32; 2], Rgba) -> Vertex,
+) -> Mesh {
+    type Placed = ([f32; 2], f32);
+    let cut = |a: Placed, b: Placed, at: f32| -> [f32; 2] {
+        let share = ((at - a.1) / (b.1 - a.1).max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+        [a.0[0] + (b.0[0] - a.0[0]) * share, a.0[1] + (b.0[1] - a.0[1]) * share]
+    };
+    let bands = bands(stops);
+    let mut mesh = Mesh::default();
+    for corners in buffers.indices.as_chunks::<3>().0 {
+        let mut placed = corners.map(|index| {
+            let p = usize::try_from(index).ok().and_then(|index| buffers.vertices.get(index)).copied().unwrap_or_default();
+            (p, along(p))
+        });
+        // Equal places are told apart by the points themselves, so an edge runs the same way in both triangles.
+        placed.sort_by(|(p, a), (q, b)| a.total_cmp(b).then(p[0].total_cmp(&q[0])).then(p[1].total_cmp(&q[1])));
+        let [a, b, c] = placed;
+        for &(from, to, start, end) in &bands {
+            // A triangle that lies along one place is in the band that begins there.
+            let within = if a.1 < c.1 { to > a.1 && from < c.1 } else { from <= a.1 && a.1 < to };
+            if !within {
+                continue;
+            }
+            let (low, high) = (from.max(a.1), to.min(c.1));
+            // The side from the first corner by the middle one to the last, then back along the longest edge.
+            let bent = |at: f32| if at <= b.1 { cut(a, b, at) } else { cut(b, c, at) };
+            let mut outline: Vec<Placed> = Vec::with_capacity(5);
+            if low <= a.1 {
+                outline.push(a);
+            } else {
+                outline.extend([(cut(a, c, low), low), (bent(low), low)]);
+            }
+            if b.1 >= low && b.1 <= high {
+                outline.push(b);
+            }
+            if high >= c.1 {
+                outline.push(c);
+            } else {
+                outline.extend([(bent(high), high), (cut(a, c, high), high)]);
+            }
+            let first = u32::try_from(mesh.vertices.len()).unwrap_or(0);
+            let count = u32::try_from(outline.len()).unwrap_or(0);
+            mesh.vertices.extend(outline.iter().map(|&(p, at)| {
+                let share = if from.is_finite() && to.is_finite() { ((at - from) / (to - from)).clamp(0.0, 1.0) } else { 0.0 };
+                corner(p, start.lerp(end, share))
+            }));
+            mesh.indices.extend((2..count).flat_map(|third| [first, first + third - 1, first + third]));
+        }
+    }
+    mesh
+}
+
+/// The triangles of `buffers` (the shape's own coordinates, `size` its box) in the document, coloured by `brush`.
+/// `tolerance` is a quarter of a pixel.
+fn colored_mesh(mut buffers: VertexBuffers<[f32; 2], u32>, brush: &Brush, size: (f32, f32), to_doc: &Affine, opacity: f32, tolerance: f32) -> Mesh {
     if let Brush::Image { picture, fit, crop, opacity: own } = brush {
-        return image_mesh(buffers, *picture, *fit, crop, size, to_doc, opacity * own);
+        return image_mesh(&buffers, *picture, *fit, crop, size, to_doc, opacity * own);
     }
     let (w, h) = (size.0.max(1e-4), size.1.max(1e-4));
-    let vertices = buffers
-        .vertices
-        .iter()
-        .map(|&[x, y]| {
-            let color = brush.at(x / w, y / h).with_opacity(opacity);
-            let p = to_doc.apply(Point::new(x, y));
-            Vertex { pos: Pos2::new(p.x, p.y), uv: WHITE_UV, color: color32(color) }
-        })
-        .collect();
-    Mesh { indices: buffers.indices.clone(), vertices, texture_id: egui::TextureId::default() }
+    let corner = |[x, y]: [f32; 2], color: Rgba| {
+        let p = to_doc.apply(Point::new(x, y));
+        Vertex { pos: Pos2::new(p.x, p.y), uv: WHITE_UV, color: color32(color.with_opacity(opacity)) }
+    };
+    if let Brush::Gradient { kind, stops, opacity: own, .. } = brush {
+        if *kind == GradientKind::Linear {
+            let along = |[x, y]: [f32; 2]| brush.along(x / w, y / h);
+            return banded(&buffers, stops, &along, &|p, color| corner(p, color.with_opacity(*own)));
+        }
+        subdivide(&mut buffers, size.0.max(size.1) / GRADIENT_PIECES, tolerance * GRADIENT_FINEST, &|[x, y]| brush.at(x / w, y / h));
+    }
+    let vertices = buffers.vertices.iter().map(|&[x, y]| corner([x, y], brush.at(x / w, y / h))).collect();
+    Mesh { indices: buffers.indices, vertices, texture_id: egui::TextureId::default() }
 }
 
 /// A six-number `AffineTransform` from the file.
@@ -2634,13 +2904,15 @@ fn text_job_in(style: &TextStyle, face: &FaceChoice, color: Color32, scale: f32)
     job
 }
 
+/// Whether `text` has letters, and they are large enough to be drawn.
+fn text_shows(text: &TextItem, camera: &Camera) -> bool {
+    !text.style.content.is_empty() && text.style.size * camera.zoom >= 1.0
+}
+
 /// Draws `text` through `camera`; `steady` is whether the zoom is at rest (see [`glyph_scale`]), and `warmth`
 /// knows which sizes its letters have been drawn at.
 fn draw_text(painter: &Painter, camera: &Camera, view: egui::Rect, text: &TextItem, steady: bool, warmth: &Warmth) {
     let z = camera.zoom;
-    if text.style.content.is_empty() || text.style.size * z < 1.0 {
-        return;
-    }
     let (wanted, _) = glyph_scale(text.style.size, z, painter.ctx().pixels_per_point(), steady);
     let (laid, there) = warmth.size(text.key, wanted);
     if !there {
@@ -2846,45 +3118,108 @@ mod tests {
     use super::*;
 
     #[test]
-    fn moved_meshes_are_kept_while_the_look_and_the_item_stay() {
+    fn meshes_are_joined_and_kept_while_the_look_and_the_items_stay() {
         use std::sync::Arc;
-        let corner = |x: f32| egui::epaint::Vertex { pos: Pos2::new(x, 0.0), uv: Pos2::ZERO, color: Color32::WHITE };
+        let corner = |x: f32| Vertex { pos: Pos2::new(x, 0.0), uv: Pos2::ZERO, color: Color32::WHITE };
         let mesh = Arc::new(Mesh { indices: vec![0, 1, 2], vertices: vec![corner(0.0), corner(1.0), corner(2.0)], ..Default::default() });
+        let other = Arc::new(Mesh::clone(&mesh));
         let view = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
         let camera = Camera { center: Point::new(0.0, 0.0), zoom: 2.0 };
         let shift = |by: f32| move |p: Pos2| Pos2::new(p.x + by, p.y);
+        let plain = egui::TextureId::default();
         let mut moved = Moved::default();
-        // The first frame of a look keeps nothing: the look may be gone with the next frame.
-        moved.begin(&camera, view, 2);
-        let first = moved.of(0, &mesh, shift(10.0));
-        assert_eq!(moved.slots.len(), 0);
-        // The second keeps what it moves, and the third is handed the very same mesh.
-        moved.begin(&camera, view, 2);
-        let second = moved.of(0, &mesh, shift(10.0));
-        moved.begin(&camera, view, 2);
-        let third = moved.of(0, &mesh, shift(10.0));
-        assert!(Arc::ptr_eq(&second, &third) && !Arc::ptr_eq(&first, &second));
-        assert!((third.vertices[1].pos.x - 11.0).abs() < 1e-6 && (mesh.vertices[1].pos.x - 1.0).abs() < 1e-6);
-        // An item with another mesh (built again) is moved anew, though its place in the list is the same.
+        moved.begin(&camera, view);
+        let first = moved.join(&[&mesh, &other], plain, shift(10.0));
+        assert_eq!((first.vertices.len(), first.indices.as_slice()), (6, &[0, 1, 2, 3, 4, 5][..]));
+        assert!((first.vertices[4].pos.x - 11.0).abs() < 1e-6 && (mesh.vertices[1].pos.x - 1.0).abs() < 1e-6);
+        // The next frame of the same look is handed the very same one.
+        moved.begin(&camera, view);
+        let second = moved.join(&[&mesh, &other], plain, shift(10.0));
+        moved.begin(&camera, view);
+        assert!(Arc::ptr_eq(&second, &moved.join(&[&mesh, &other], plain, shift(10.0))));
+        // A mesh built again takes the place of its old one, whether the batch can be written to or not.
+        for _held in [Some(second.clone()), None] {
+            let rebuilt = Arc::new(Mesh { vertices: vec![corner(7.0), corner(8.0), corner(9.0)], ..Mesh::clone(&mesh) });
+            moved.begin(&camera, view);
+            let third = moved.join(&[&mesh, &rebuilt], plain, shift(10.0));
+            assert_eq!(third.vertices.iter().map(|v| v.pos.x).collect::<Vec<_>>(), [10.0, 11.0, 12.0, 17.0, 18.0, 19.0]);
+            assert_eq!(third.indices, [0, 1, 2, 3, 4, 5]);
+        }
+        // Drawn with another texture, it is made anew.
         let rebuilt = Arc::new(Mesh::clone(&mesh));
-        moved.begin(&camera, view, 2);
-        assert!(!Arc::ptr_eq(&moved.of(0, &rebuilt, shift(10.0)), &third));
-        // An item that isn't drawn gives its mesh up.
-        moved.begin(&camera, view, 2);
-        moved.skip(0);
-        assert!(moved.slots.iter().all(Option::is_none));
-        // Another look (a pan, a zoom, the canvas somewhere else in the window) empties everything.
-        moved.begin(&camera, view, 2);
-        moved.of(1, &mesh, shift(10.0));
-        let panned = Camera { center: Point::new(5.0, 0.0), zoom: 2.0 };
-        moved.begin(&panned, view, 2);
-        assert_eq!(moved.slots.len(), 0);
-        assert!((moved.of(1, &mesh, shift(20.0)).vertices[0].pos.x - 20.0).abs() < 1e-6);
-        // A shorter list lets go of the slots past its end.
-        moved.begin(&panned, view, 2);
-        moved.of(1, &mesh, shift(20.0));
-        moved.begin(&panned, view, 1);
-        assert_eq!(moved.slots.len(), 1);
+        moved.begin(&camera, view);
+        assert_eq!(moved.join(&[&mesh, &rebuilt], egui::TextureId::User(3), shift(10.0)).texture_id, egui::TextureId::User(3));
+        // Another look makes every batch anew.
+        moved.begin(&Camera { center: Point::new(5.0, 0.0), zoom: 2.0 }, view);
+        assert!((moved.join(&[&mesh], plain, shift(20.0)).vertices[0].pos.x - 20.0).abs() < 1e-6);
+        // A frame with fewer batches lets go of the rest.
+        moved.join(&[&other], plain, shift(20.0));
+        moved.end();
+        assert_eq!(moved.batches.len(), 2);
+        moved.begin(&camera, view);
+        moved.end();
+        assert!(moved.batches.is_empty());
+    }
+
+    /// A box of 100 by 100 as two triangles.
+    fn square() -> VertexBuffers<[f32; 2], u32> {
+        let mut buffers = VertexBuffers::new();
+        buffers.vertices = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+        buffers.indices = vec![0, 1, 2, 0, 2, 3];
+        buffers
+    }
+
+    fn gradient(kind: GradientKind, rotation: f32, stops: Vec<(f32, Rgba)>) -> Brush {
+        Brush::Gradient { kind, center: Point::new(0.5, 0.5), size: Point::new(1.0, 1.0), rotation, stops, opacity: 1.0 }
+    }
+
+    #[test]
+    fn a_gradient_is_painted_as_its_colours_say_everywhere_also_where_they_jump() {
+        let (red, blue, white) = (Rgba { r: 255, g: 0, b: 0, a: 255 }, Rgba { r: 0, g: 0, b: 255, a: 255 }, Rgba::WHITE);
+        let jumping = vec![(0.0, red), (0.35, red), (0.35, white), (0.7, blue), (1.0, white)];
+        for (kind, rotation, most) in
+            [(GradientKind::Linear, 0.0, 0), (GradientKind::Linear, 30.0, 0), (GradientKind::Linear, 215.0, 0), (GradientKind::Radial, 0.0, 200)]
+        {
+            let brush = gradient(kind, rotation, jumping.clone());
+            let mesh = colored_mesh(square(), &brush, (100.0, 100.0), &Affine::IDENTITY, 1.0, 0.25);
+            let mut painted = crate::raster::Bitmap::new(100, 100);
+            painted.triangles(&mesh, |p| [p.x, p.y], None, None, false);
+            let mut wrong = 0;
+            for (at, pixel) in painted.px.iter().enumerate() {
+                let [x, y] = [at % 100, at / 100].map(|v| f32::from(u8::try_from(v).unwrap()) + 0.5);
+                assert!(pixel[3] > 0.99, "a gap at {x}, {y}");
+                let wanted = crate::raster::pixel(color32(brush.at(x / 100.0, y / 100.0)));
+                // A pixel right on the jump may fall to either side.
+                let on_the_jump = (brush.along(x / 100.0, y / 100.0) - 0.35).abs() < 1e-4;
+                wrong += usize::from(!on_the_jump && pixel.iter().zip(wanted).any(|(a, b)| (a - b).abs() > 0.03));
+            }
+            assert!(wrong <= most, "{wrong} pixels are wrong at {rotation} degrees");
+        }
+        // An even gradient takes few triangles.
+        let even =
+            colored_mesh(square(), &gradient(GradientKind::Linear, 0.0, vec![(0.0, red), (1.0, blue)]), (100.0, 100.0), &Affine::IDENTITY, 1.0, 0.25);
+        assert_eq!(even.indices.len(), 6);
+    }
+
+    #[test]
+    fn a_shadow_follows_its_layer_at_any_zoom() {
+        let view = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 100.0));
+        for zoom in [0.37, 1.0, 40.0] {
+            let camera = Camera { center: Point::new(0.0, 0.0), zoom };
+            let shape = soft_shadow(&camera, view, &Rect::new(0.0, 0.0, 30.0, 20.0), 2.0, Point::new(1.5, 7.5), 9.0, Color32::BLACK);
+            assert!((shape.rect.min - Pos2::new(50.0 + 1.5 * zoom, 50.0 + 7.5 * zoom)).length() < 1e-3);
+            assert!((shape.blur_width - 9.0 * zoom).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_picture_says_how_large_all_of_it_would_be() {
+        let corner = |x: f32, y: f32, u: f32, v: f32| Vertex { pos: Pos2::new(x, y), uv: Pos2::new(u, v), color: Color32::WHITE };
+        // The left half of a picture, 50 by 100: all of it is 100 by 100.
+        let vertices = vec![corner(0.0, 0.0, 0.0, 0.0), corner(50.0, 0.0, 0.5, 0.0), corner(50.0, 100.0, 0.5, 1.0), corner(0.0, 100.0, 0.0, 1.0)];
+        let mesh = Mesh { indices: vec![0, 1, 2, 0, 2, 3], vertices, ..Default::default() };
+        assert!((picture_side(&mesh).unwrap() - 100.0).abs() < 1e-3);
+        assert_eq!(picture_side(&Mesh::default()), None);
     }
 
     #[test]
