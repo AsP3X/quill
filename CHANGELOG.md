@@ -9,6 +9,11 @@ in the app before they download the update. Write it for them.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-22
+
+Moving around large designs is smoother, exports are many times faster, and
+gradients, photos and shadows are drawn more cleanly.
+
 ### Changed
 
 - **Moving around a design with many round shapes is smoother.** Quill does
