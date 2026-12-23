@@ -56,15 +56,14 @@ Download from the [latest release](https://github.com/AsP3X/quill/releases/lates
 Each release lists the SHA-256 of its files in `SHA256SUMS.txt`, which is
 signed in `SHA256SUMS.txt.minisig` ([minisign](https://jedisct1.github.io/minisign/)).
 
-The files are not code-signed, and the Mac app is not notarised by Apple.
-That is why the first start needs one extra step:
-
-- **Windows.** SmartScreen shows "Windows protected your PC". Choose
-  **More info**, then **Run anyway**.
-- **macOS.** The first start is stopped with "Apple could not verify
-  Quill is free of malware". Open **System Settings → Privacy &
-  Security**, scroll to the message about Quill, and choose **Open
-  Anyway**. This is needed once.
+- **Windows.** If SmartScreen shows "Windows protected your PC", first
+  verify the download against the signed checksums from the official release.
+  Then choose **More info**, followed by **Run anyway**.
+- **macOS.** Official macOS releases from 0.5.2 are Developer ID-signed
+  and notarised by Apple. Open the DMG and drag Quill to Applications.
+  A Gatekeeper override is not normally required. If macOS cannot verify
+  the app, check that the download came from the official release and
+  verify its integrity instead of bypassing the warning.
 
 There are no downloads for Linux yet; see [Building](docs/BUILDING.md).
 
