@@ -39,25 +39,27 @@ Knowing this helps to judge a report.
   every start. It is not reachable from other computers.
 - **It runs programs you installed.** The `claude` program for the chat, and
   your browser when you choose to download an update there.
-- **It asks GitHub for the latest release.** At start and once a day, from
-  `api.github.com`, sending only the app's name and version. If GitHub says
+- **It asks GitHub for the latest release.** At start and at the interval
+  chosen in Settings (every five minutes by default), from `api.github.com`,
+  sending only the app's name and version. If GitHub says
   the repository cannot be seen without a sign-in, it asks again with the
   one from `GH_TOKEN`, `GITHUB_TOKEN` or the GitHub CLI; that token goes to
   `api.github.com` only and is never saved or logged. Settings → General →
   "Look for new versions" switches the check off.
-- **It installs an update when you ask it to.** Nothing is downloaded before
-  you choose **Update and restart**. Then the installer of that release is
-  fetched from this repository's releases by its file number (no address in
-  GitHub's answer is followed), saved in the temporary folder, and compared
-  with the SHA-256 checksum in the release's `SHA256SUMS.txt`; a file that
-  differs is deleted and not run. On Windows the setup wizard is then run;
-  on a Mac the app is copied out of the disk image and put in the old one's
-  place. The checksum comes from the same release as the file, so it guards
-  against a damaged or swapped download, not against a release that was
-  itself tampered with. A copy that can't replace itself opens a page of
-  this repository's releases in your browser instead, and no other address.
-- **The releases are not code-signed**, and the Mac app is not notarised.
-  `SHA256SUMS.txt` in each release lets you check a download.
+- **It installs an update when you ask it to.** After you choose **Update
+  and restart**, Quill fetches the release's `SHA256SUMS.txt` and its
+  detached signature, `SHA256SUMS.txt.minisig`, by their asset numbers.
+  Quill verifies the signature against the public keys bundled with the app
+  and checks that it is for the offered version before downloading the
+  installer. It then verifies the installer's SHA-256 against the signed
+  manifest. An invalid signature or a mismatched installer is rejected.
+  On Windows the setup wizard is then run; on a Mac Quill also verifies that
+  the app is signed by its own Apple Developer ID team before replacing
+  the old copy. A copy that can't replace itself opens a page of this
+  repository's releases in your browser instead, and no other address.
+- **Official macOS releases from 0.5.2 are Developer ID-signed and
+  notarised by Apple.** Each release includes a signed checksum manifest
+  so you can also verify downloads manually.
 
 Problems in any of these areas are in scope. So is anything that makes
 Quill run a command, write a file or send data that the user did not ask
